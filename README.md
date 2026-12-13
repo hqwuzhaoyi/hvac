@@ -1,6 +1,6 @@
 # HVAC 三恒系统本地控制
 
-基于 Modbus RTU 协议的暖通空调控制系统，提供 Web 界面进行房间温度、环境监测和控制。
+基于 Modbus TCP 协议的暖通空调控制系统，提供 Web 界面进行房间温度、环境监测和控制。
 
 ## 功能特性
 
@@ -24,7 +24,7 @@ cd hvac-backend
 pip install -r requirements.txt
 
 # 前端依赖
-cd hvac-web
+cd ../hvac-web
 npm install
 ```
 
@@ -56,7 +56,7 @@ npm run dev
 
 ```yaml
 modbus:
-  host: "192.168.110.200"  # Modbus 设备 IP
+  host: "192.0.2.10"  # Modbus 设备 IP
   port: 502                 # Modbus 端口
   slave_id: 1               # 从机 ID
   timeout: 5                # 超时时间(秒)
@@ -79,7 +79,7 @@ hvac/
 │       ├── hooks/         # 自定义 Hooks
 │       └── services/      # API 服务
 ├── custom_components/     # Home Assistant 集成
-│   └── hvac_modbus/       # HACS 自定义集成
+│   └── hvac_modbus/       # Home Assistant 自定义集成
 └── start.sh               # 启动脚本
 ```
 
@@ -93,44 +93,42 @@ hvac/
 
 ## Home Assistant 集成
 
-通过 HACS 安装自定义集成，可在 Home Assistant 中直接通过 Modbus TCP 控制 HVAC 系统（无需独立后端服务）。
+### 升级前必读
+
+2.1.0 停止为九个旧读数供数，1049 移除 `status` 属性。升级前请备份旧组件和看板，
+对照[迁移表](docs/registers.md)排查自动化、模板和外部客户端，**先移除引用旧供水读数的看板行**。
+若业务依赖实测供水温度，请等独立水温测点确认后再升级。1029 表示处理侧空气温度，
+不可当作水温、接入原控制逻辑或沿用旧统计 ID。1062、1066 是设定点，不能替代实测水温。
 
 ### 架构说明
 
 集成直接通过 Modbus TCP 协议与 HVAC 设备通信，无需运行独立的后端服务。
 
 ```
-Home Assistant --> Modbus TCP --> HVAC 设备 (192.168.110.200:502)
+Home Assistant --> Modbus TCP --> HVAC 设备 (TCP 502)
 ```
 
 ### 安装方式
 
-#### 方式一：手动安装
+#### 手动安装
 
-1. 将 `custom_components/hvac_modbus` 目录复制到 Home Assistant 的 `custom_components` 目录下：
-   ```bash
-   cp -r custom_components/hvac_modbus /path/to/homeassistant/custom_components/
-   ```
+将源码中的 `custom_components/hvac_modbus/` 完整放到 HA 配置目录的
+`custom_components/hvac_modbus/`，确认其下直接包含 `manifest.json`、`__init__.py` 和
+`brand/`。升级时先将旧目录备份到组件目录外，避免混用版本。重启 Home Assistant。
 
-2. 重启 Home Assistant
+#### HACS 自定义仓库（待实装验证）
 
-#### 方式二：HACS 安装
-
-1. 打开 Home Assistant，进入 **HACS** > **集成**
-2. 点击右上角 **⋮** 菜单，选择 **自定义仓库**
-3. 添加仓库：
-   - 仓库 URL：`https://github.com/hqwuzhaoyi/hvac`
-   - 类别：选择 **Integration**
-4. 点击 **添加**，等待仓库加载完成
-5. 在 HACS 集成列表中找到 **HVAC Modbus**，点击 **下载**
-6. 下载完成后重启 Home Assistant
+本项目按 [HACS 集成目录规范](https://www.hacs.xyz/docs/publish/integration/)组织源码，
+根目录 `hacs.json` 不随组件手动复制。未使用独立 ZIP 发布模式。
+在 HACS 自定义仓库中可按 Integration 类别添加 `https://github.com/hqwuzhaoyi/hvac`。
+请核对实际提供的版本，未发布的本地候选版无法通过此路径下载。
 
 ### 配置集成
 
 1. 进入 **设置** > **设备与服务** > **添加集成**
 2. 搜索 "HVAC Modbus"
 3. 输入 Modbus 设备连接参数：
-   - 主机：Modbus 设备 IP（默认 `192.168.110.200`）
+   - 主机：请填写实际 Modbus 设备 IP
    - 端口：Modbus 端口（默认 `502`）
    - 从机 ID：Modbus 从机 ID（默认 `1`）
    - 扫描间隔：数据刷新间隔（默认 `30` 秒）
@@ -138,23 +136,21 @@ Home Assistant --> Modbus TCP --> HVAC 设备 (192.168.110.200:502)
 
 ### 提供的实体
 
-#### Climate 恒温器（4个）
-| 实体 ID | 名称 | 功能 |
-|---------|------|------|
-| climate.hvac_living_room | 客厅恒温器 | 温度显示与设定 |
-| climate.hvac_master_bedroom | 主卧恒温器 | 温度显示与设定 |
-| climate.hvac_second_bedroom | 次卧恒温器 | 温度显示与设定 |
-| climate.hvac_study_room | 书房恒温器 | 温度显示与设定 |
+以下房间名称为历史配置标签，请先核对实际分组。文中的 entity_id 均为示例，
+以 HA 实体注册表为准。集成的 unique_id 与看板中使用的 entity_id 用途不同。
 
-#### Sensor 传感器（默认启用 34 个）
+#### Climate 恒温器（4 个）
 
-另有默认禁用的 1048 只读诊断。寄存器含义与升级注意事项见[点表说明](docs/registers.md)。
+客厅、主卧、次卧、书房各有一个目标温度控制。电源、运行模式和在家模式全系统共享。
+
+#### Sensor 传感器（默认启用 24 个）
+
+2.1.0 另有 27 个默认禁用的只读诊断，旧版已注册的 1049 沿用原启用状态。寄存器含义与升级注意事项见[点表说明](docs/registers.md)。
 
 - **环境监测**：PM2.5、CO2、室外温度、室外湿度
 - **房间传感器**：每个房间的温度、湿度、露点温度、设计基准温
-- **系统阈值与送风**：制热送风下限、制冷送风设定、加湿停止上限、送风口湿度
-- **约克主机**：供回水温度、模式反馈（待核验）
-- **新风系统**：状态码、频率、两路电流和两路水温（待核验）
+- **系统阈值**：制热送风下限、制冷送风设定、加湿停止上限
+- **可选诊断**：空气温湿度、含湿量、饱和温压、阶段原值、分组实温与目标、需求候选
 - **连接状态**：HVAC 连接状态
 
 #### Switch 开关（8 个）
@@ -173,47 +169,11 @@ Home Assistant --> Modbus TCP --> HVAC 设备 (192.168.110.200:502)
 - 制热供水设定点
 - 制冷供水设定点
 
-### 温度单位设置
+### 控制范围
 
-集成默认使用摄氏度（°C）。如果 Home Assistant 显示华氏度（°F），请修改全局设置：
-
-1. 进入 **设置** > **一般设置**
-2. 找到 **单位系统**
-3. 选择 **公制** 或将温度单位改为 **摄氏度**
-
-或在 `configuration.yaml` 中添加：
-```yaml
-homeassistant:
-  unit_system: metric
-```
-
-### 控制操作说明
-
-#### 恒温器控制
-
-每个房间的恒温器支持：
-- **查看当前温度**：显示房间实时温度
-- **设定目标温度**：点击 +/- 按钮或拖动滑块调整
-- **切换模式**：选择制热、制冷或关闭
-- **预设模式**：在家模式 / 离家模式
-
-#### 系统开关
-
-| 开关 | 功能 | 说明 |
-|------|------|------|
-| 系统电源 | 总开关 | 关闭后整个系统停止运行 |
-| 在家模式 | 模式切换 | 离家时关闭可节能 |
-| 厨卫辐射 | 厨卫地暖 | 控制厨房卫生间辐射供暖 |
-| 加湿功能 | 加湿器 | 控制新风加湿功能 |
-
-#### 运行模式
-
-| 模式 | 说明 |
-|------|------|
-| 制冷 | 夏季制冷模式 |
-| 制热 | 冬季制热模式 |
-| 通风 | 仅通风不调温 |
-| 除湿 | 除湿模式 |
+温度原生单位为 °C。各房间目标温度独立，**在任一恒温器上选择关闭会关闭系统总电源**。
+选择制冷或制热会开启系统电源并设置全局模式。在家和离家预设也作用于整个系统。
+运行模式选择器另提供通风和除湿选项。
 
 ### Dashboard 配置示例
 
@@ -257,141 +217,17 @@ entities:
     name: 新风风速
 ```
 
-### 实体完整列表
+### 本地离线测试
 
-#### Climate 恒温器
-
-| 实体 ID | 名称 |
-|---------|------|
-| climate.hvac_living_room | 客厅恒温器 |
-| climate.hvac_master_bedroom | 主卧恒温器 |
-| climate.hvac_second_bedroom | 次卧恒温器 |
-| climate.hvac_study_room | 书房恒温器 |
-
-#### Sensor 传感器
-
-| 实体 ID | 名称 |
-|---------|------|
-| sensor.hvac_env_indoor_pm25 | 室内 PM2.5 |
-| sensor.hvac_env_indoor_co2 | 室内 CO2 |
-| sensor.hvac_env_outdoor_temp | 室外温度 |
-| sensor.hvac_env_outdoor_humidity | 室外湿度 |
-| sensor.hvac_living_room_temp | 客厅温度 |
-| sensor.hvac_living_room_humidity | 客厅湿度 |
-| sensor.hvac_living_room_dew_point | 客厅露点 |
-| sensor.hvac_master_bedroom_temp | 主卧温度 |
-| sensor.hvac_master_bedroom_humidity | 主卧湿度 |
-| sensor.hvac_master_bedroom_dew_point | 主卧露点 |
-| sensor.hvac_second_bedroom_temp | 次卧温度 |
-| sensor.hvac_second_bedroom_humidity | 次卧湿度 |
-| sensor.hvac_second_bedroom_dew_point | 次卧露点 |
-| sensor.hvac_study_room_temp | 书房温度 |
-| sensor.hvac_study_room_humidity | 书房湿度 |
-| sensor.hvac_study_room_dew_point | 书房露点 |
-| sensor.hvac_york_supply_temp | 约克供水温度 |
-| sensor.hvac_york_return_temp | 约克回水温度 |
-| sensor.hvac_fresh_air_compressor_freq | 新风压缩机频率 |
-| sensor.hvac_fresh_air_supply_temp | 新风供水温度 |
-| sensor.hvac_fresh_air_return_temp | 新风回水温度 |
-| sensor.hvac_connection_status | HVAC 连接状态 |
-
-#### Switch 开关
-
-| 实体 ID | 名称 |
-|---------|------|
-| switch.hvac_system_power | 系统电源 |
-| switch.hvac_home_mode | 在家模式 |
-| switch.hvac_kitchen_radiant | 厨卫辐射 |
-| switch.hvac_humidifier | 加湿功能 |
-
-#### Select 选择器
-
-| 实体 ID | 名称 | 选项 |
-|---------|------|------|
-| select.hvac_run_mode | 运行模式 | 制冷/制热/通风/除湿 |
-
-#### Number 数值
-
-| 实体 ID | 名称 | 范围 |
-|---------|------|------|
-| number.hvac_fan_speed | 新风风速 | 0-100% |
-| number.hvac_heating_setpoint | 制热供水设定点 | 30-60°C |
-| number.hvac_cooling_setpoint | 制冷供水设定点 | 5-30°C |
-
-### 本地测试
-
-#### 方式一：Docker 启动 Home Assistant（推荐）
+从仓库根目录执行以下命令。测试使用合成寄存器和模拟客户端，不连接设备。
 
 ```bash
-# 1. 创建配置目录
-mkdir -p ~/homeassistant
-
-# 2. 启动 Home Assistant 容器
-docker run -d \
-  --name homeassistant \
-  --privileged \
-  --restart=unless-stopped \
-  -e TZ=Asia/Shanghai \
-  -v ~/homeassistant:/config \
-  --network host \
-  ghcr.io/home-assistant/home-assistant:stable
-
-# 3. 等待启动完成（约1-2分钟），访问 http://localhost:8123
-# 首次访问需要创建管理员账号
-
-# 4. 安装集成（使用符号链接方便开发调试）
-mkdir -p ~/homeassistant/custom_components
-ln -s $(pwd)/custom_components/hvac_modbus ~/homeassistant/custom_components/hvac_modbus
-
-# 5. 重启容器使集成生效
-docker restart homeassistant
+python3 -B -m unittest discover -s tests -v
 ```
 
-#### 方式二：使用现有 Home Assistant
-
-```bash
-# 复制集成到 HA 配置目录
-cp -r custom_components/hvac_modbus /path/to/homeassistant/custom_components/
-
-# 重启 Home Assistant
-# HA OS: ha core restart
-# Docker: docker restart homeassistant
-# venv: sudo systemctl restart home-assistant@homeassistant
-```
-
-#### 配置集成
-
-1. 打开 Home Assistant Web 界面（http://localhost:8123）
-2. 进入 **设置** > **设备与服务**
-3. 点击右下角 **添加集成** 按钮
-4. 搜索 "HVAC Modbus"
-5. 输入 Modbus 设备地址：
-   - 主机：`192.168.110.200`（Modbus 设备 IP）
-   - 端口：`502`（Modbus TCP 端口）
-   - 从机 ID：`1`
-6. 点击提交完成配置
-
-**注意**：使用 `--network host` 模式确保 Docker 容器可以直接访问局域网内的 Modbus 设备。
-
-#### 验证实体
-
-在 HA 中检查：
-- **开发者工具** > **状态**：搜索 `hvac` 查看所有实体
-- **概览** 页面添加实体卡片验证数据显示
-
-#### 开发调试
-
-查看 Home Assistant 日志：
-```bash
-# Docker 方式
-docker logs homeassistant -f
-
-# HA OS
-ha core logs
-
-# venv
-journalctl -u home-assistant -f
-```
+测试不能替代 HA 注册表、历史统计、HACS 安装或真实依赖兼容性验证。
+升级后如找不到旧读数，先核对[停用实体及诊断地址](docs/registers.md)。
+在集成的实体列表中显示已禁用项，按需启用诊断。
 
 ### 使用示例
 

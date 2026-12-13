@@ -5,13 +5,13 @@ from typing import Any
 
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, SensorStateClass
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import PERCENTAGE, UnitOfTemperature, UnitOfFrequency, UnitOfElectricCurrent
+from homeassistant.const import PERCENTAGE, UnitOfTemperature, EntityCategory
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import DOMAIN, ROOM_IDS, ROOM_NAMES
 from .coordinator import HVACDataCoordinator
-from .registers import FRESH_AIR_DIAGNOSTICS, YORK_DIAGNOSTICS
+from .registers import DIAGNOSTICS, REGISTERS, ROOMS
 
 try:
     from homeassistant.const import UnitOfDensity, UnitOfRatio
@@ -51,7 +51,6 @@ async def async_setup_entry(
         HVACSystemSensor(coordinator, "heating_supply_temp_limit", "制热送风温度下限", SensorDeviceClass.TEMPERATURE, UnitOfTemperature.CELSIUS),
         HVACSystemSensor(coordinator, "cooling_supply_temp_set", "制冷送风温度设定", SensorDeviceClass.TEMPERATURE, UnitOfTemperature.CELSIUS),
         HVACSystemSensor(coordinator, "humidity_stop_limit", "加湿停止上限", SensorDeviceClass.HUMIDITY, PERCENTAGE),
-        HVACSystemSensor(coordinator, "fresh_air_outlet_humidity", "新风机送风口湿度", SensorDeviceClass.HUMIDITY, PERCENTAGE),
     ])
     
     # Room sensors (扩展)
@@ -65,24 +64,13 @@ async def async_setup_entry(
             HVACRoomSensor(coordinator, room_id, "design_temp", f"{room_name}设计基准温", SensorDeviceClass.TEMPERATURE, UnitOfTemperature.CELSIUS),
         ])
     
-    # York sensors (扩展)
-    entities.extend([
-        HVACYorkSensor(coordinator, "supply_temp", "约克供水温度", SensorDeviceClass.TEMPERATURE, UnitOfTemperature.CELSIUS),
-        HVACYorkSensor(coordinator, "return_temp", "约克回水温度", SensorDeviceClass.TEMPERATURE, UnitOfTemperature.CELSIUS),
-        HVACYorkRunModeSensor(coordinator, "run_mode_feedback", "约克运行模式反馈"),
-    ])
-    
-    # Fresh air sensors (扩展)
-    entities.extend([
-        HVACFreshAirStatusCodeSensor(coordinator, "status_code1", "新风机状态码"),
-        HVACFreshAirSensor(coordinator, "compressor_freq", "新风压缩机频率", SensorDeviceClass.FREQUENCY, UnitOfFrequency.HERTZ),
-        HVACFreshAirSensor(coordinator, "total_current", "新风机整机电流", SensorDeviceClass.CURRENT, UnitOfElectricCurrent.AMPERE),
-        HVACFreshAirSensor(coordinator, "compressor_current", "新风机压缩机电流", SensorDeviceClass.CURRENT, UnitOfElectricCurrent.AMPERE),
-        HVACFreshAirSensor(coordinator, "supply_temp", "新风供水温度", SensorDeviceClass.TEMPERATURE, UnitOfTemperature.CELSIUS),
-        HVACFreshAirSensor(coordinator, "return_temp", "新风回水温度", SensorDeviceClass.TEMPERATURE, UnitOfTemperature.CELSIUS),
-    ])
-    
-    entities.append(HVACRawSensor(coordinator, "register_1048", "寄存器 1048（待核验）", None, None))
+    entities.extend(HVACDiagnosticSensor(coordinator, addr) for addr in DIAGNOSTICS)
+    for room in ROOMS.values():
+        group = room["temp"]
+        for key, label in (("temp", "实温"), ("setpoint", "目标温度")):
+            entities.append(HVACDiagnosticSensor(
+                coordinator, room[key], f"{group} 组{label}"
+            ))
 
     # Connection status sensor
     entities.append(HVACConnectionSensor(coordinator))
@@ -174,161 +162,6 @@ class HVACEnvironmentSensor(SensorEntity):
         )
 
 
-def _diagnostics(coordinator: HVACDataCoordinator, address: int) -> dict[str, Any]:
-    """Keep the unsigned wire value separate from the interpreted state."""
-    register = coordinator.get_register_data(address)
-    return {
-        "register_address": address,
-        "raw_value": register["raw"] if register else None,
-        "verification": "用途及换算待本机固件点表或面板核验",
-    }
-
-
-class HVACYorkSensor(SensorEntity):
-    """Sensor entity for york data."""
-
-    _attr_has_entity_name = True
-    _attr_state_class = SensorStateClass.MEASUREMENT
-
-    def __init__(
-        self,
-        coordinator: HVACDataCoordinator,
-        data_key: str,
-        name: str,
-        device_class: SensorDeviceClass | None,
-        unit: str | None,
-    ) -> None:
-        """Initialize the sensor."""
-        self.coordinator = coordinator
-        self._data_key = data_key
-        self._attr_unique_id = f"hvac_york_{data_key}"
-        self._attr_name = name
-        self._attr_device_class = device_class
-        self._attr_native_unit_of_measurement = unit
-
-    @property
-    def native_value(self) -> float | None:
-        """Return the native value."""
-        york_data = self.coordinator.get_york_data()
-        return york_data.get(self._data_key)
-
-    @property
-    def extra_state_attributes(self) -> dict[str, Any]:
-        return _diagnostics(self.coordinator, YORK_DIAGNOSTICS[self._data_key])
-
-    @property
-    def available(self) -> bool:
-        """Return if entity is available."""
-        return self.coordinator.last_update_success and self.native_value is not None
-
-    async def async_added_to_hass(self) -> None:
-        """When entity is added to hass."""
-        self.async_on_remove(
-            self.coordinator.async_add_listener(self.async_write_ha_state)
-        )
-
-
-class HVACFreshAirSensor(SensorEntity):
-    """Sensor entity for fresh air data."""
-
-    _attr_has_entity_name = True
-    _attr_state_class = SensorStateClass.MEASUREMENT
-
-    def __init__(
-        self,
-        coordinator: HVACDataCoordinator,
-        data_key: str,
-        name: str,
-        device_class: SensorDeviceClass | None,
-        unit: str | None,
-    ) -> None:
-        """Initialize the sensor."""
-        self.coordinator = coordinator
-        self._data_key = data_key
-        self._attr_unique_id = f"hvac_fresh_air_{data_key}"
-        self._attr_name = name
-        self._attr_device_class = device_class
-        self._attr_native_unit_of_measurement = unit
-
-    @property
-    def native_value(self) -> float | None:
-        """Return the native value."""
-        fresh_air_data = self.coordinator.get_fresh_air_data()
-        return fresh_air_data.get(self._data_key)
-
-    @property
-    def extra_state_attributes(self) -> dict[str, Any]:
-        return _diagnostics(self.coordinator, FRESH_AIR_DIAGNOSTICS[self._data_key])
-
-    @property
-    def available(self) -> bool:
-        """Return if entity is available."""
-        return self.coordinator.last_update_success and self.native_value is not None
-
-    async def async_added_to_hass(self) -> None:
-        """When entity is added to hass."""
-        self.async_on_remove(
-            self.coordinator.async_add_listener(self.async_write_ha_state)
-        )
-
-
-class HVACFreshAirStatusCodeSensor(SensorEntity):
-    """Sensor entity for fresh air status code."""
-
-    _attr_has_entity_name = True
-    _attr_icon = "mdi:information-outline"
-
-    def __init__(
-        self,
-        coordinator: HVACDataCoordinator,
-        data_key: str,
-        name: str,
-    ) -> None:
-        """Initialize the sensor."""
-        self.coordinator = coordinator
-        self._data_key = data_key
-        self._attr_unique_id = f"hvac_fresh_air_{data_key}"
-        self._attr_name = name
-
-    @property
-    def native_value(self) -> str | None:
-        """Return the native value as hex string."""
-        fresh_air_data = self.coordinator.get_fresh_air_data()
-        value = fresh_air_data.get(self._data_key)
-        if value is not None:
-            return f"0x{value:04X}"
-        return None
-
-    @property
-    def extra_state_attributes(self) -> dict[str, Any]:
-        """Return additional state attributes."""
-        fresh_air_data = self.coordinator.get_fresh_air_data()
-        value = fresh_air_data.get(self._data_key)
-        attrs = _diagnostics(self.coordinator, FRESH_AIR_DIAGNOSTICS[self._data_key])
-        if value is not None:
-            attrs["bits"] = {f"bit_{i}": (value >> i) & 1 for i in range(16)}
-            attrs["decimal"] = value
-            attrs["hex"] = f"0x{value:04X}"
-            attrs["binary"] = f"0b{value:016b}"
-            # 状态描述
-            if value == 0x8104:
-                attrs["status"] = "正常运行"
-            else:
-                attrs["status"] = "未知状态"
-        return attrs
-
-    @property
-    def available(self) -> bool:
-        """Return if entity is available."""
-        return self.coordinator.last_update_success and self.native_value is not None
-
-    async def async_added_to_hass(self) -> None:
-        """When entity is added to hass."""
-        self.async_on_remove(
-            self.coordinator.async_add_listener(self.async_write_ha_state)
-        )
-
-
 class HVACSystemSensor(SensorEntity):
     """Sensor entity for system threshold data."""
 
@@ -369,61 +202,68 @@ class HVACSystemSensor(SensorEntity):
         )
 
 
-class HVACRawSensor(HVACSystemSensor):
-    """Optional read-only diagnostic for the unidentified register."""
-
-    _attr_entity_registry_enabled_default = False
-    _attr_state_class = None
-
-    @property
-    def extra_state_attributes(self) -> dict[str, Any]:
-        return _diagnostics(self.coordinator, 1048)
-
-
-class HVACYorkRunModeSensor(SensorEntity):
-    """Sensor entity for York run mode feedback."""
+class HVACDiagnosticSensor(SensorEntity):
+    """Expose existing register samples without any control or additional I/O."""
 
     _attr_has_entity_name = True
-    _attr_icon = "mdi:air-conditioner"
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_entity_registry_enabled_default = False
+    _attr_should_poll = False
 
-    RUN_MODE_MAP = {
-        0: "制冷",
-        1: "制热",
-        8: "循环",
-    }
-
-    def __init__(
-        self,
-        coordinator: HVACDataCoordinator,
-        data_key: str,
-        name: str,
-    ) -> None:
-        """Initialize the sensor."""
+    def __init__(self, coordinator: HVACDataCoordinator, address: int, label: str | None = None):
         self.coordinator = coordinator
-        self._data_key = data_key
-        self._attr_unique_id = f"hvac_york_{data_key}"
-        self._attr_name = name
+        self._address = address
+        info = REGISTERS[address]
+        self._attr_unique_id = {
+            1048: "hvac_register_1048",
+            1049: "hvac_fresh_air_status_code1",
+        }.get(address, f"hvac_diag_{address}")
+        self._attr_name = f"{label or info['name']} ({address})"
+        unit = info["unit"]
+        self._attr_native_unit_of_measurement = unit or None
+        self._attr_device_class = {
+            "°C": SensorDeviceClass.TEMPERATURE,
+            "%": SensorDeviceClass.HUMIDITY,
+        }.get(unit)
+        # Avoid recording codes and unverified candidates as measurements.
+        self._attr_state_class = (
+            SensorStateClass.MEASUREMENT if unit and address != 1161 else None
+        )
 
     @property
-    def native_value(self) -> str | None:
-        """Return the native value."""
-        york_data = self.coordinator.get_york_data()
-        value = york_data.get(self._data_key)
-        if value is not None:
-            return self.RUN_MODE_MAP.get(value, f"未知({value})")
-        return None
+    def native_value(self) -> float | str | None:
+        register = self.coordinator.get_register_data(self._address)
+        if register is None:
+            return None
+        if self._address == 1049:
+            return f"0x{register['raw']:04X}"
+        return register["value"]
 
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
-        return _diagnostics(self.coordinator, YORK_DIAGNOSTICS[self._data_key])
+        register = self.coordinator.get_register_data(self._address)
+        raw = register["raw"] if register else None
+        attrs = {
+            "register_address": self._address,
+            "raw_value": raw,
+            "verification": DIAGNOSTICS[self._address]["desc"]
+            if self._address in DIAGNOSTICS else "按地址组显示，房间名称需现场核对",
+        }
+        if raw is not None and self._address == 1049:
+            attrs["bits"] = {f"bit_{i}": (raw >> i) & 1 for i in range(16)}
+            attrs["decimal"] = raw
+            attrs["hex"] = f"0x{raw:04X}"
+            attrs["binary"] = f"0b{raw:016b}"
+            attrs["window_bit13"] = (raw >> 13) & 1
+        if raw is not None and self._address == 1050:
+            attrs["zero_1048_indicator_bit0"] = raw & 1
+        return attrs
 
     @property
     def available(self) -> bool:
-        """Return if entity is available."""
         return self.coordinator.last_update_success and self.native_value is not None
 
     async def async_added_to_hass(self) -> None:
-        """When entity is added to hass."""
         self.async_on_remove(
             self.coordinator.async_add_listener(self.async_write_ha_state)
         )

@@ -146,31 +146,80 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.entities["hvac_living_room_climate"].available, address)
 
     def test_diagnostics(self):
-        raw = {1029: 214, 1030: 360, 1031: 4, 1048: 33, 1049: 0xA504,
-               1161: 420, 1162: 65504, 1163: 65532, 1164: 275, 1165: 225}
-        self.co.data = self.client._parse_data(raw)
-        for address, key, expected in (
-            (1029, "york_supply_temp", 21.4), (1030, "york_return_temp", 36),
-            (1031, "york_run_mode_feedback", "未知(4)"), (1048, "register_1048", 33),
-            (1049, "fresh_air_status_code1", "0xA504"),
-            (1161, "fresh_air_compressor_freq", 420), (1162, "fresh_air_total_current", -3.2),
-            (1163, "fresh_air_compressor_current", -0.4), (1164, "fresh_air_supply_temp", 27.5),
-            (1165, "fresh_air_return_temp", 22.5),
-        ):
+        samples = {
+            1029: (214, 21.4, "°C"), 1030: (360, 36, "%"), 1031: (4, 4, None),
+            1045: (578, 5.78, "g/kg"), 1046: (631, 6.31, "g/kg"),
+            1048: (33, 33, None), 1049: (0xA504, "0xA504", None),
+            1050: (2, 2, None), 1051: (65535, 65535, None), 1052: (0, 0, None),
+            1161: (420, 42, "°C"), 1162: (65504, -3.2, "°C"),
+            1163: (65, 6.5, "bar(g)"), 1164: (275, 27.5, "°C"),
+            1165: (225, 22.5, "bar(g)"),
+        }
+        self.co.data = self.client._parse_data({a: v[0] for a, v in samples.items()})
+        for address, (raw, expected, unit) in samples.items():
+            key = {1048: "register_1048", 1049: "fresh_air_status_code1"}.get(
+                address, f"diag_{address}"
+            )
             entity = self.entities["hvac_" + key]
-            attrs = entity.extra_state_attributes
-            self.assertEqual(attrs["register_address"], address)
-            self.assertEqual(attrs["raw_value"], raw[address])
-            if isinstance(expected, str):
-                self.assertEqual(entity.native_value, expected)
-            else:
+            self.assertEqual(entity._attr_native_unit_of_measurement, unit)
+            self.assertEqual(entity.extra_state_attributes["register_address"], address)
+            self.assertEqual(entity.extra_state_attributes["raw_value"], raw)
+            self.assertAlmostEqual(entity.native_value, expected)
+        for address in (1029, 1161, 1162, 1164):
+            for word, expected in ((65504, -3.2), (32, 3.2)):
+                self.co.data = self.client._parse_data({address: word})
+                self.assertAlmostEqual(self.entities[f"hvac_diag_{address}"].native_value, expected)
+        for address in (1030, 1163, 1165):
+            self.assertEqual(registers.scale_value(65535, address), 6553.5)
+
+    def test_phase_bits(self):
+        phase = self.entities["hvac_fresh_air_status_code1"]
+        indicator = self.entities["hvac_diag_1050"]
+        for word, flag, value in ((0xA504, 1, 0), (0x8104, 0, 33)):
+            self.co.data = self.client._parse_data({1048: value, 1049: word, 1050: 2 + flag})
+            attrs = phase.extra_state_attributes
+            self.assertNotIn("status", attrs)
+            self.assertEqual(attrs["binary"], f"0b{word:016b}")
+            self.assertEqual(sum(attrs["bits"][f"bit_{i}"] << i for i in range(16)), word)
+            self.assertEqual(attrs["window_bit13"], flag)
+            self.assertEqual(indicator.extra_state_attributes["zero_1048_indicator_bit0"], flag)
+        self.co.data = self.client._parse_data({1050: 1})
+        self.assertFalse(self.entities["hvac_register_1048"].available)
+        self.assertNotIn("window_bit13", phase.extra_state_attributes)
+        self.co.data = self.client._parse_data({1048: 0})
+        self.assertNotIn("zero_1048_indicator_bit0", indicator.extra_state_attributes)
+
+    def test_diagnostic_isolation(self):
+        for key in ("york_supply_temp", "york_return_temp", "york_run_mode_feedback",
+                    "fresh_air_outlet_humidity", "fresh_air_compressor_freq",
+                    "fresh_air_total_current", "fresh_air_compressor_current",
+                    "fresh_air_supply_temp", "fresh_air_return_temp"):
+            self.assertNotIn("hvac_" + key, self.entities)
+        self.assertEqual(registers.REGISTER_RANGES, [
+            (1024, 30), (1062, 10), (1085, 40), (1133, 2), (1161, 10),
+        ])
+        for addr, info in registers.DIAGNOSTICS.items():
+            self.assertEqual(info["rw"], "RO")
+            self.assertTrue(any(start <= addr < start + n for start, n in registers.REGISTER_RANGES))
+        for entity in self.entities.values():
+            if isinstance(entity, sensor.HVACDiagnosticSensor):
+                self.assertFalse(entity._attr_entity_registry_enabled_default)
+                self.assertFalse(entity._attr_should_poll)
+                if not entity._attr_native_unit_of_measurement or entity._address == 1161:
+                    self.assertIsNone(entity._attr_state_class)
+
+    def test_group_targets(self):
+        for group, target, candidate, mirror in (
+            (1085, 1094, 1091, 1090), (1095, 1104, 1100, 1101),
+            (1105, 1113, 1112, 1110), (1117, 1115, 1122, 1123),
+        ):
+            self.co.data = self.client._parse_data({group: 218, target: 45, candidate: 3, mirror: 40})
+            for addr, expected in ((group, 21.8), (target, 22.5), (candidate, 3)):
+                entity = self.entities[f"hvac_diag_{addr}"]
+                self.assertIn(f"{group} 组", entity._attr_name)
                 self.assertAlmostEqual(entity.native_value, expected)
-            if address in (1029, 1030):
-                self.assertEqual(entity._attr_name, registers.REGISTERS[address]["name"])
-        attrs = self.entities["hvac_fresh_air_status_code1"].extra_state_attributes
-        self.assertEqual(attrs["binary"], "0b1010010100000100")
-        self.assertEqual(len(attrs["bits"]), 16)
-        self.assertEqual(sum(attrs["bits"][f"bit_{i}"] << i for i in range(16)), 0xA504)
+            self.co.data = self.client._parse_data({mirror: 40})
+            self.assertFalse(self.entities[f"hvac_diag_{target}"].available)
 
     async def test_controls(self):
         wire = self.client._client = MagicMock(connected=True)

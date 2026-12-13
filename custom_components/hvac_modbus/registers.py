@@ -34,14 +34,9 @@ REGISTERS = {
     1039: {"name": "全局设计基准温", "unit": "°C", "signed": True, "rw": "RO", "scaling": 0.1, "desc": "点表参考值", "group": "system"},
     1040: {"name": "寄存器 1040", "unit": "", "rw": "RO", "scaling": 1, "signed": True, "desc": "有符号原值", "group": "system"},
     1041: {"name": "运行模式", "unit": "", "rw": "RW", "scaling": 1, "desc": "1:制冷 2:制热 3:通风 4:除湿", "group": "system"},
-    1046: {"name": "新风机送风口湿度", "unit": "%", "rw": "RO", "scaling": 0.1, "desc": "监控送风是否过湿", "group": "system"},
     1047: {"name": "新风风速设定", "unit": "%", "rw": "RW", "scaling": 1, "desc": "风速百分比", "group": "system"},
-    1048: {"name": "寄存器 1048", "unit": "", "rw": "RO", "scaling": 1, "desc": "用途未核实，禁止写入", "group": "system"},
     
     # ========== 约克主机区 ==========
-    1029: {"name": "约克供水温度", "unit": "°C", "signed": True, "rw": "RO", "scaling": 0.1, "desc": "主机供水温度", "group": "york"},
-    1030: {"name": "约克回水温度", "unit": "°C", "signed": True, "rw": "RO", "scaling": 0.1, "desc": "主机回水温度", "group": "york"},
-    1031: {"name": "约克运行模式反馈", "unit": "", "rw": "RO", "scaling": 1, "desc": "0:冷 1:热 8:循环", "group": "york"},
     1062: {"name": "制热供水设定点", "unit": "°C", "signed": True, "rw": "RW", "scaling": 0.1, "desc": "制热模式供水温度设定", "group": "york"},
     1066: {"name": "制冷供水设定点", "unit": "°C", "signed": True, "rw": "RW", "scaling": 0.1, "desc": "制冷模式供水温度设定", "group": "york"},
     
@@ -89,25 +84,39 @@ REGISTERS = {
     1133: {"name": "厨卫辐射开关", "unit": "", "rw": "RW", "scaling": 1, "desc": "厨房卫生间辐射控制", "group": "kitchen"},
     
     # ========== 新风系统 ==========
-    1049: {"name": "新风机状态码1", "unit": "", "rw": "RO", "scaling": 1, "desc": "0x8104表示正常运行", "group": "fresh_air"},
-    1161: {"name": "新风压缩机频率", "unit": "Hz", "rw": "RO", "scaling": 1, "desc": "新风机压缩机运行频率", "group": "fresh_air"},
-    1162: {"name": "新风机整机电流", "unit": "A", "signed": True, "rw": "RO", "scaling": 0.1, "desc": "新风机整机电流", "group": "fresh_air"},
-    1163: {"name": "新风机压缩机电流", "unit": "A", "signed": True, "rw": "RO", "scaling": 0.1, "desc": "新风机压缩机电流", "group": "fresh_air"},
-    1164: {"name": "新风内部供水温", "unit": "°C", "signed": True, "rw": "RO", "scaling": 0.1, "desc": "新风机内部换热器温1", "group": "fresh_air"},
-    1165: {"name": "新风内部回水温", "unit": "°C", "signed": True, "rw": "RO", "scaling": 0.1, "desc": "新风机内部换热器温2", "group": "fresh_air"},
     1168: {"name": "面板加湿开关", "unit": "", "rw": "RW", "scaling": 1, "desc": "1:开 0:关", "group": "fresh_air"},
 }
 
-# 延续现有实体的数据来源。截图与文字点表对供回水的标注相反，待现场核验。
-YORK_DIAGNOSTICS = {"supply_temp": 1029, "return_temp": 1030, "run_mode_feedback": 1031}
-FRESH_AIR_DIAGNOSTICS = {
-    "status_code1": 1049,
-    "compressor_freq": 1161,
-    "total_current": 1162,
-    "compressor_current": 1163,
-    "supply_temp": 1164,
-    "return_temp": 1165,
+# 只读诊断复用已有 FC03 数据块，按地址独立于旧实体及控制分组。
+def _diagnostic(name, desc, unit="", scaling=1):
+    return {
+        "name": name, "desc": desc, "group": "diagnostics", "rw": "RO",
+        "unit": unit, "scaling": scaling, "signed": unit == "°C",
+    }
+
+
+DIAGNOSTICS = {
+    1029: _diagnostic("处理侧空气温度", "测点位置待核实", "°C", 0.1),
+    1030: _diagnostic("处理侧空气相对湿度", "测点位置待核实", "%", 0.1),
+    1031: _diagnostic("状态原码", "不推断运行模式"),
+    1045: _diagnostic("参考侧含湿量", "每千克干空气中的水蒸气质量", "g/kg", 0.01),
+    1046: _diagnostic("处理侧含湿量", "每千克干空气中的水蒸气质量", "g/kg", 0.01),
+    1048: _diagnostic("阶段原值", "用途未核实，禁止写入"),
+    1049: _diagnostic("阶段字", "bit13 指示观察窗口，不能判定正常或故障"),
+    1050: _diagnostic("阶段字", "bit0 与 1048 为零同步，仅为观测关联"),
+    1051: _diagnostic("阶段原值", "含义未确认"),
+    1052: _diagnostic("阶段原值", "含义未确认"),
+    1161: _diagnostic("温度候选", "用途及机组归属未确认", "°C", 0.1),
+    1162: _diagnostic("低侧饱和温度", "机组归属未确认", "°C", 0.1),
+    1163: _diagnostic("低侧表压", "机组归属未确认", "bar(g)", 0.1),
+    1164: _diagnostic("高侧饱和温度", "机组归属未确认", "°C", 0.1),
+    1165: _diagnostic("高侧表压", "机组归属未确认", "bar(g)", 0.1),
+    1091: _diagnostic("1085 组需求候选", "原值，不能判定阀位"),
+    1100: _diagnostic("1095 组需求候选", "原值，不能判定阀位"),
+    1112: _diagnostic("1105 组需求候选", "原值，不能判定阀位"),
+    1122: _diagnostic("1117 组需求候选", "原值，不能判定阀位"),
 }
+REGISTERS.update(DIAGNOSTICS)
 
 # 房间配置（统一使用面板寄存器作为主控制）
 ROOMS = {
@@ -119,6 +128,7 @@ ROOMS = {
 
 # 分组名称
 GROUP_NAMES = {
+    "diagnostics": "只读诊断",
     "environment": "环境监测",
     "system": "系统控制",
     "york": "约克主机",
@@ -136,7 +146,7 @@ REGISTER_RANGES = [
     (1062, 10),   # 约克主机: 1062-1071
     (1085, 40),   # 房间区: 1085-1124
     (1133, 2),    # 厨卫: 1133-1134
-    (1161, 10),   # 新风: 1161-1170
+    (1161, 10),   # 温压及加湿: 1161-1170
 ]
 
 

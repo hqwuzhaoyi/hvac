@@ -8,7 +8,7 @@ from pymodbus.client import AsyncModbusTcpClient
 from pymodbus.exceptions import ModbusException
 
 from .registers import (
-    FRESH_AIR_DIAGNOSTICS, REGISTERS, REGISTER_RANGES, ROOMS, YORK_DIAGNOSTICS,
+    REGISTERS, REGISTER_RANGES, ROOMS,
     scale_value, unscale_value,
 )
 
@@ -204,7 +204,6 @@ class HVACModbusClient:
             "cooling_supply_temp_set": self._get_scaled_value(raw_data, 1036),
             "humidity_stop_limit": raw_data.get(1037),
             "register_1048": raw_data.get(1048),
-            "fresh_air_outlet_humidity": self._get_scaled_value(raw_data, 1046),
         }
 
         # Parse environment data
@@ -217,16 +216,12 @@ class HVACModbusClient:
 
         # Parse york data
         result["york"] = {
-            **{key: self._get_scaled_value(raw_data, addr)
-               for key, addr in YORK_DIAGNOSTICS.items()},
             "heating_setpoint": self._get_scaled_value(raw_data, 1062),
             "cooling_setpoint": self._get_scaled_value(raw_data, 1066),
         }
 
         # Parse fresh air data
         result["fresh_air"] = {
-            **{key: self._get_scaled_value(raw_data, addr)
-               for key, addr in FRESH_AIR_DIAGNOSTICS.items()},
             "humidifier": _switch_state(raw_data.get(1168)),
         }
 
