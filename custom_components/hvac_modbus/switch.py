@@ -53,10 +53,10 @@ class HVACPowerSwitch(SwitchEntity):
         self._modbus = modbus
 
     @property
-    def is_on(self) -> bool:
+    def is_on(self) -> bool | None:
         """Return True if entity is on."""
         system_data = self.coordinator.get_system_data()
-        return system_data.get("power", False)
+        return system_data.get("power")
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn the entity on."""
@@ -71,7 +71,7 @@ class HVACPowerSwitch(SwitchEntity):
     @property
     def available(self) -> bool:
         """Return if entity is available."""
-        return self.coordinator.last_update_success
+        return self.coordinator.last_update_success and self.is_on is not None
 
     async def async_added_to_hass(self) -> None:
         """When entity is added to hass."""
@@ -94,10 +94,10 @@ class HVACHomeModeSwitch(SwitchEntity):
         self._modbus = modbus
 
     @property
-    def is_on(self) -> bool:
+    def is_on(self) -> bool | None:
         """Return True if entity is on."""
         system_data = self.coordinator.get_system_data()
-        return system_data.get("home_mode", False)
+        return system_data.get("home_mode")
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn the entity on."""
@@ -112,7 +112,7 @@ class HVACHomeModeSwitch(SwitchEntity):
     @property
     def available(self) -> bool:
         """Return if entity is available."""
-        return self.coordinator.last_update_success
+        return self.coordinator.last_update_success and self.is_on is not None
 
     async def async_added_to_hass(self) -> None:
         """When entity is added to hass."""
@@ -135,10 +135,10 @@ class HVACKitchenRadiantSwitch(SwitchEntity):
         self._modbus = modbus
 
     @property
-    def is_on(self) -> bool:
+    def is_on(self) -> bool | None:
         """Return True if entity is on."""
         kitchen_data = self.coordinator.get_kitchen_data()
-        return kitchen_data.get("radiant", False)
+        return kitchen_data.get("radiant")
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn the entity on."""
@@ -153,7 +153,7 @@ class HVACKitchenRadiantSwitch(SwitchEntity):
     @property
     def available(self) -> bool:
         """Return if entity is available."""
-        return self.coordinator.last_update_success
+        return self.coordinator.last_update_success and self.is_on is not None
 
     async def async_added_to_hass(self) -> None:
         """When entity is added to hass."""
@@ -176,10 +176,10 @@ class HVACHumidifierSwitch(SwitchEntity):
         self._modbus = modbus
 
     @property
-    def is_on(self) -> bool:
+    def is_on(self) -> bool | None:
         """Return True if entity is on."""
         fresh_air_data = self.coordinator.get_fresh_air_data()
-        return fresh_air_data.get("humidifier", False)
+        return fresh_air_data.get("humidifier")
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn the entity on."""
@@ -194,7 +194,7 @@ class HVACHumidifierSwitch(SwitchEntity):
     @property
     def available(self) -> bool:
         """Return if entity is available."""
-        return self.coordinator.last_update_success
+        return self.coordinator.last_update_success and self.is_on is not None
 
     async def async_added_to_hass(self) -> None:
         """When entity is added to hass."""
@@ -218,12 +218,12 @@ class HVACRoomRadiantSwitch(SwitchEntity):
         self._attr_name = f"{room_name}辐射"
 
     @property
-    def is_on(self) -> bool:
+    def is_on(self) -> bool | None:
         """Return True if entity is on."""
         room_data = self.coordinator.get_room_data(self._room_id)
         if room_data:
-            return room_data.get("radiant", False)
-        return False
+            return room_data.get("radiant")
+        return None
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         """Turn the entity on."""
@@ -238,7 +238,7 @@ class HVACRoomRadiantSwitch(SwitchEntity):
     @property
     def available(self) -> bool:
         """Return if entity is available."""
-        return self.coordinator.last_update_success
+        return self.coordinator.last_update_success and self.is_on is not None
 
     async def async_added_to_hass(self) -> None:
         """When entity is added to hass."""

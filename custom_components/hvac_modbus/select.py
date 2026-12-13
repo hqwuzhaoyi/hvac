@@ -65,7 +65,7 @@ class HVACRunModeSelect(SelectEntity):
     @property
     def available(self) -> bool:
         """Return if entity is available."""
-        return self.coordinator.last_update_success
+        return self.coordinator.last_update_success and self.current_option is not None
 
     async def async_added_to_hass(self) -> None:
         """When entity is added to hass."""

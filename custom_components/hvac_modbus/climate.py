@@ -37,7 +37,7 @@ class HVACRoomClimate(ClimateEntity):
     """Climate entity for a room."""
 
     _attr_has_entity_name = True
-    _attr_temperature_unit = UnitOfTemperature.CELSIUS
+    _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
     _attr_target_temperature_step = 0.5
     _attr_min_temp = 16.0
     _attr_max_temp = 30.0
@@ -62,42 +62,43 @@ class HVACRoomClimate(ClimateEntity):
         return self.coordinator.get_room_data(self._room_id)
 
     @property
-    def current_temperature(self) -> float | None:
+    def native_current_temperature(self) -> float | None:
         """Return current temperature."""
         if self.room_data:
             return self.room_data.get("temp")
         return None
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         """Return target temperature."""
         if self.room_data:
             return self.room_data.get("setpoint")
         return None
 
-    @property
-    def hvac_mode(self) -> HVACMode:
-        """Return hvac mode."""
-        system_data = self.coordinator.get_system_data()
-        power = system_data.get("power", False)
-        
-        if not power:
-            return HVACMode.OFF
-        
-        run_mode = system_data.get("run_mode", 1)
-        
-        if run_mode == 1:  # 制冷
-            return HVACMode.COOL
-        elif run_mode == 2:  # 制热
-            return HVACMode.HEAT
-        else:
-            return HVACMode.OFF
+    # Older Core releases read the legacy names directly.
+    if not hasattr(ClimateEntity, "native_temperature_unit"):
+        _attr_temperature_unit = _attr_native_temperature_unit
+        current_temperature = native_current_temperature
+        target_temperature = native_target_temperature
 
     @property
-    def preset_mode(self) -> str:
+    def hvac_mode(self) -> HVACMode | None:
+        """Return the mode only when system registers are present."""
+        system = self.coordinator.get_system_data()
+        power = system.get("power")
+        mode = system.get("run_mode")
+        if power is None or mode not in (1, 2, 3, 4):
+            return None
+        if not power:
+            return HVACMode.OFF
+        return {1: HVACMode.COOL, 2: HVACMode.HEAT}.get(mode, HVACMode.OFF)
+
+    @property
+    def preset_mode(self) -> str | None:
         """Return preset mode."""
-        system_data = self.coordinator.get_system_data()
-        home_mode = system_data.get("home_mode", True)
+        home_mode = self.coordinator.get_system_data().get("home_mode")
+        if home_mode is None:
+            return None
         return PRESET_HOME if home_mode else PRESET_AWAY
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
@@ -135,7 +136,13 @@ class HVACRoomClimate(ClimateEntity):
     @property
     def available(self) -> bool:
         """Return if entity is available."""
-        return self.coordinator.last_update_success and self.room_data is not None
+        return (
+            self.coordinator.last_update_success
+            and self.hvac_mode is not None
+            and self.preset_mode is not None
+            and self.native_current_temperature is not None
+            and self.native_target_temperature is not None
+        )
 
     async def async_added_to_hass(self) -> None:
         """When entity is added to hass."""

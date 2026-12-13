@@ -7,9 +7,17 @@ from typing import Any
 from pymodbus.client import AsyncModbusTcpClient
 from pymodbus.exceptions import ModbusException
 
-from .registers import REGISTERS, ROOMS, REGISTER_RANGES, scale_value, unscale_value
+from .registers import (
+    FRESH_AIR_DIAGNOSTICS, REGISTERS, REGISTER_RANGES, ROOMS, YORK_DIAGNOSTICS,
+    scale_value, unscale_value,
+)
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _switch_state(value: int | None) -> bool | None:
+    """Only interpret documented binary values."""
+    return bool(value) if value in (0, 1) else None
 
 
 class HVACModbusError(Exception):
@@ -112,6 +120,9 @@ class HVACModbusClient:
 
     async def write_register(self, address: int, value: int) -> bool:
         """Write a single holding register."""
+        if REGISTERS.get(address, {}).get("rw") != "RW":
+            _LOGGER.error("Refusing write to read-only or unknown register %s", address)
+            return False
         if not self.is_connected:
             if not await self._reconnect():
                 return False
@@ -144,9 +155,14 @@ class HVACModbusClient:
         # Read all register ranges
         for start_address, count in REGISTER_RANGES:
             registers = await self.read_registers(start_address, count)
-            if registers:
-                for i, value in enumerate(registers):
-                    raw_data[start_address + i] = value
+            if registers is None or len(registers) != count:
+                _LOGGER.warning(
+                    "FC03 %s-%s unavailable (expected %s registers, received %s)",
+                    start_address, start_address + count - 1, count, len(registers or []),
+                )
+                continue
+            for i, value in enumerate(registers):
+                raw_data[start_address + i] = value
 
         # Parse raw data into structured format
         return self._parse_data(raw_data)
@@ -172,22 +188,22 @@ class HVACModbusClient:
                 "humidity": self._get_scaled_value(raw_data, room_config["humidity"]),
                 "dew_point": self._get_scaled_value(raw_data, room_config["dew_point"]),
                 "setpoint": self._get_scaled_value(raw_data, room_config["setpoint"]),
-                "radiant": raw_data.get(room_config.get("radiant", 0), 0) == 1 if "radiant" in room_config else None,
+                "radiant": _switch_state(raw_data.get(room_config["radiant"])),
                 "design_temp": self._get_scaled_value(raw_data, room_config.get("design_temp")) if "design_temp" in room_config else None,
             }
             result["rooms"].append(room_data)
 
         # Parse system data
         result["system"] = {
-            "power": raw_data.get(1033, 0) == 1,
-            "home_mode": raw_data.get(1034, 0) == 1,
-            "run_mode": raw_data.get(1041, 1),
-            "fan_speed": raw_data.get(1047, 0),
+            "power": _switch_state(raw_data.get(1033)),
+            "home_mode": _switch_state(raw_data.get(1034)),
+            "run_mode": raw_data.get(1041),
+            "fan_speed": raw_data.get(1047),
             # 新增系统阈值
             "heating_supply_temp_limit": self._get_scaled_value(raw_data, 1035),
             "cooling_supply_temp_set": self._get_scaled_value(raw_data, 1036),
             "humidity_stop_limit": raw_data.get(1037),
-            "humidity_start_point": raw_data.get(1048),
+            "register_1048": raw_data.get(1048),
             "fresh_air_outlet_humidity": self._get_scaled_value(raw_data, 1046),
         }
 
@@ -201,32 +217,27 @@ class HVACModbusClient:
 
         # Parse york data
         result["york"] = {
-            "supply_temp": self._get_scaled_value(raw_data, 1029),
-            "return_temp": self._get_scaled_value(raw_data, 1030),
-            "run_mode_feedback": raw_data.get(1031),
+            **{key: self._get_scaled_value(raw_data, addr)
+               for key, addr in YORK_DIAGNOSTICS.items()},
             "heating_setpoint": self._get_scaled_value(raw_data, 1062),
             "cooling_setpoint": self._get_scaled_value(raw_data, 1066),
         }
 
         # Parse fresh air data
         result["fresh_air"] = {
-            "status_code1": raw_data.get(1049),
-            "compressor_freq": self._get_scaled_value(raw_data, 1161),
-            "total_current": self._get_scaled_value(raw_data, 1162),
-            "compressor_current": self._get_scaled_value(raw_data, 1163),
-            "supply_temp": self._get_scaled_value(raw_data, 1164),
-            "return_temp": self._get_scaled_value(raw_data, 1165),
-            "humidifier": raw_data.get(1168, 0) == 1,
+            **{key: self._get_scaled_value(raw_data, addr)
+               for key, addr in FRESH_AIR_DIAGNOSTICS.items()},
+            "humidifier": _switch_state(raw_data.get(1168)),
         }
 
         # Parse kitchen data
         result["kitchen"] = {
-            "radiant": raw_data.get(1133, 0) == 1,
+            "radiant": _switch_state(raw_data.get(1133)),
         }
 
         # Build grouped registers for compatibility
         for address, value in raw_data.items():
-            if address in REGISTERS:
+            if address in REGISTERS and value is not None:
                 reg_info = REGISTERS[address]
                 group = reg_info.get("group", "unknown")
                 if group not in result["registers"]:
@@ -244,7 +255,7 @@ class HVACModbusClient:
 
     def _get_scaled_value(self, raw_data: dict[int, int], address: int) -> float | None:
         """Get scaled value from raw data."""
-        if address in raw_data:
+        if raw_data.get(address) is not None:
             return scale_value(raw_data[address], address)
         return None
 
@@ -309,13 +320,6 @@ class HVACModbusClient:
             return False
         address = room_config["radiant"]
         return await self.write_register(address, 1 if on else 0)
-
-    async def set_humidity_start_point(self, humidity: int) -> bool:
-        """Set humidity start point for humidifier."""
-        if not 0 <= humidity <= 100:
-            _LOGGER.error("Invalid humidity start point: %s", humidity)
-            return False
-        return await self.write_register(1048, humidity)
 
     async def test_connection(self) -> bool:
         """Test connection to the Modbus device."""
