@@ -1,0 +1,21 @@
+{
+  "options": {
+    "step": {
+      "init": {
+        "title": "Polling and room names",
+        "description": "Groups use the temperature register address. Names do not change control addresses. Custom entity names take precedence.",
+        "data": {
+          "scan_interval": "Polling interval (seconds)",
+          "room_name_1085": "Group 1085 display name",
+          "room_name_1095": "Group 1095 display name",
+          "room_name_1105": "Group 1105 display name",
+          "room_name_1117": "Group 1117 display name"
+        }
+      }
+    },
+    "error": {
+      "empty_name": "Enter a nonempty room name",
+      "duplicate_name": "Room names must be unique"
+    }
+  }
+}

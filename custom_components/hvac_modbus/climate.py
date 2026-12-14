@@ -10,7 +10,8 @@ from homeassistant.const import UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN, ROOM_IDS, ROOM_NAMES
+from .const import DOMAIN, ROOM_IDS
+from .registers import display_name
 from .coordinator import HVACDataCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -28,7 +29,7 @@ async def async_setup_entry(
     
     entities = []
     for room_id in ROOM_IDS:
-        entities.append(HVACRoomClimate(coordinator, modbus, room_id))
+        entities.append(HVACRoomClimate(coordinator, modbus, room_id, display_name(entry.options, room_id)))
     
     async_add_entities(entities)
 
@@ -47,14 +48,14 @@ class HVACRoomClimate(ClimateEntity):
         ClimateEntityFeature.TARGET_TEMPERATURE | ClimateEntityFeature.PRESET_MODE
     )
 
-    def __init__(self, coordinator: HVACDataCoordinator, modbus, room_id: str) -> None:
+    def __init__(self, coordinator: HVACDataCoordinator, modbus, room_id: str, name: str) -> None:
         """Initialize the climate entity."""
         self.coordinator = coordinator
         self._modbus = modbus
         self._room_id = room_id
         self._attr_unique_id = f"hvac_{room_id}_climate"
         self._attr_translation_key = f"hvac_{room_id}"
-        self._attr_name = f"{ROOM_NAMES.get(room_id, room_id)} 恒温器"
+        self._attr_name = f"{name} 恒温器"
 
     @property
     def room_data(self) -> dict[str, Any] | None:

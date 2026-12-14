@@ -8,6 +8,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .modbus import HVACModbusClient, HVACModbusError
+from .observations import Observations
 from .const import DEFAULT_SCAN_INTERVAL, DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
@@ -31,6 +32,7 @@ class HVACDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             update_interval=timedelta(seconds=scan_interval),
         )
         self._scan_interval = scan_interval
+        self.observations = Observations(scan_interval)
 
     @property
     def connected(self) -> bool:
@@ -46,8 +48,10 @@ class HVACDataCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             if not data.get("connected", False):
                 _LOGGER.warning("Modbus device not connected, attempting reconnect...")
                 
+            data["observations"] = self.observations.update(data)
             return data
         except Exception as err:
+            self.observations.reset_continuity()
             _LOGGER.error("Error reading from Modbus device: %s", err)
             raise UpdateFailed(f"Error communicating with Modbus: {err}") from err
 

@@ -1,0 +1,119 @@
+"""Run directly with HA Core 2026.12.2. Use a temporary, network-free registry."""
+
+import asyncio
+from pathlib import Path
+import sys
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pymodbus.client
+from homeassistant import bootstrap, config_entries, core, loader
+from homeassistant.helpers import entity_registry as er
+
+DOMAIN = "hvac_modbus"
+
+
+def block_network(event, args):
+    if event in ("socket.connect", "socket.getaddrinfo", "socket.sendto", "socket.bind"):
+        raise AssertionError(event)
+
+
+class FakeClient:
+    connected = False
+
+    def __init__(self, host, port, timeout):
+        assert host == "offline.invalid"
+
+    async def connect(self):
+        self.connected = True
+        return True
+
+    def close(self):
+        self.connected = False
+
+    async def read_holding_registers(self, address, count, device_id):
+        values = {1033: 1, 1034: 1, 1041: 2, 1047: 50, 1062: 350, 1094: 44}
+        return SimpleNamespace(
+            isError=lambda: False,
+            registers=[values.get(i, 210) for i in range(address, address + count)],
+        )
+
+
+async def run(path):
+    hass = core.HomeAssistant(path)
+    hass.config.skip_pip = True
+    loader.async_setup(hass)
+    hass.config_entries = config_entries.ConfigEntries(hass, {})
+    await loader.async_get_custom_components(hass)
+    assert await bootstrap.async_load_base_functionality(hass)
+    registry = er.async_get(hass)
+    entry = config_entries.ConfigEntry(
+        version=2, minor_version=1, domain=DOMAIN, title="test", source="user",
+        unique_id="test", subentries_data=None, discovery_keys={},
+        data=dict(host="offline.invalid", port=1502, scan_interval=77, slave_id=7),
+        options={"legacy": True},
+    )
+    await hass.config_entries.async_add(entry)
+    await hass.async_block_till_done()
+    assert entry.state == config_entries.ConfigEntryState.LOADED
+
+    def snapshot():
+        return {item.unique_id: item for item in er.async_entries_for_config_entry(
+            registry, entry.entry_id
+        )}
+
+    before = snapshot()
+    assert len(before) == 92, len(before)
+    assert sum(not item.disabled for item in before.values()) == 67
+    registry.async_update_entity(before["hvac_living_room_temp"].entity_id, name="保留")
+    # Simulate old integration defaults, explicit user opt-out and opt-in.
+    for address, reason in ((1029, er.RegistryEntryDisabler.INTEGRATION),
+                            (1030, er.RegistryEntryDisabler.USER), (1161, None)):
+        registry.async_update_entity(before[f"hvac_diag_{address}"].entity_id, disabled_by=reason)
+    # Mix verified registers with optional raw words, including both legacy IDs.
+    selected = ["hvac_register_1048", "hvac_fresh_air_status_code1"] + [
+        f"hvac_diag_{a}" for a in (1045, 1046, 1162, 1163, 1164, 1165, 1161, 1050, 1051, 1052)
+    ]
+    for key in selected:
+        registry.async_update_entity(before[key].entity_id, disabled_by=None)
+    flow = hass.config_entries.options
+    form = await flow.async_init(entry.entry_id)
+    values = form["data_schema"]({})
+    assert values["scan_interval"] == 77 and values["room_name_1085"] == "客厅"
+    values.update(room_name_1085="  ", room_name_1095="次卧")
+    form = await flow.async_configure(form["flow_id"], user_input=values)
+    assert form["errors"] == {"room_name_1085": "empty_name", "room_name_1105": "duplicate_name"}
+    values.update(room_name_1085=" 东区 ", room_name_1095="西区",
+                  room_name_1105="北区", room_name_1117="南区", scan_interval=90)
+    await flow.async_configure(form["flow_id"], user_input=values)
+    await hass.async_block_till_done()
+    assert entry.options["legacy"] and entry.options["room_name_1085"] == "东区"
+    assert hass.data[DOMAIN][entry.entry_id]["coordinator"].update_interval.total_seconds() == 90
+    after = snapshot()
+    assert {key: (e.id, e.entity_id) for key, e in before.items()} == {
+        key: (e.id, e.entity_id) for key, e in after.items()
+    }
+    assert not after["hvac_diag_1029"].disabled
+    assert after["hvac_diag_1030"].disabled_by == er.RegistryEntryDisabler.USER
+    assert all(not after[key].disabled for key in selected)
+    assert "东区" in after["hvac_diag_1091"].original_name
+    assert "东区" in after["hvac_diag_1094"].original_name
+    assert "东区" in after["hvac_observation_delta_1085"].original_name
+    for room, label in zip(("living_room", "master_bedroom", "second_bedroom", "study_room"),
+                           ("东区", "西区", "北区", "南区"), strict=True):
+        for key in ("temp", "humidity", "dew_point", "design_temp", "climate", "radiant"):
+            item = after[f"hvac_{room}_{key}"]
+            assert item.original_name.startswith(label), item.original_name
+            friendly = hass.states.get(item.entity_id).attributes["friendly_name"]
+            assert friendly == ("保留" if item.unique_id == "hvac_living_room_temp"
+                                else item.original_name), friendly
+    await hass.async_stop()
+    print("HA registry, options reload, names and user overrides passed")
+
+
+if __name__ == "__main__":
+    sys.addaudithook(block_network)
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    with TemporaryDirectory() as path, patch.object(pymodbus.client, "AsyncModbusTcpClient", FakeClient):
+        asyncio.run(run(path))

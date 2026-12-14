@@ -2,13 +2,14 @@
 
 import asyncio
 import logging
+from time import monotonic
 from typing import Any
 
 from pymodbus.client import AsyncModbusTcpClient
 from pymodbus.exceptions import ModbusException
 
 from .registers import (
-    REGISTERS, REGISTER_RANGES, ROOMS,
+    REGISTERS, REGISTER_RANGES, OPTIONAL_RANGES, ROOMS,
     scale_value, unscale_value,
 )
 
@@ -41,6 +42,7 @@ class HVACModbusClient:
         self._slave_id = slave_id
         self._timeout = timeout
         self._client: AsyncModbusTcpClient | None = None
+        self._retry_after = {}
         self._lock = asyncio.Lock()
         self._connected = False
 
@@ -94,8 +96,9 @@ class HVACModbusClient:
 
     async def read_registers(self, address: int, count: int) -> list[int] | None:
         """Read holding registers from the device."""
+        optional = (address, count) in OPTIONAL_RANGES
         if not self.is_connected:
-            if not await self._reconnect():
+            if optional or not await self._reconnect():
                 return None
 
         async with self._lock:
@@ -106,16 +109,18 @@ class HVACModbusClient:
                     device_id=self._slave_id,
                 )
                 if result.isError():
-                    _LOGGER.error("Modbus read error at address %s: %s", address, result)
+                    log = _LOGGER.debug if optional else _LOGGER.error
+                    log("Modbus read error at address %s: %s", address, result)
                     return None
                 return list(result.registers)
-            except ModbusException as err:
-                _LOGGER.error("Modbus exception reading address %s: %s", address, err)
-                self._connected = False
-                return None
             except Exception as err:
-                _LOGGER.error("Unexpected error reading address %s: %s", address, err)
-                self._connected = False
+                if optional:
+                    # Let is_connected reflect the transport; an unsupported
+                    # range alone does not invalidate a live connection.
+                    _LOGGER.debug("Optional FC03 %s failed: %s", address, err)
+                else:
+                    _LOGGER.error("Modbus exception reading address %s: %s", address, err)
+                    self._connected = False
                 return None
 
     async def write_register(self, address: int, value: int) -> bool:
@@ -164,7 +169,24 @@ class HVACModbusClient:
             for i, value in enumerate(registers):
                 raw_data[start_address + i] = value
 
-        # Parse raw data into structured format
+        # A legacy controller may reject or ignore optional FC03 requests.
+        # Do not reconnect for probes.
+        deadline = monotonic() + 2
+        for start, count in OPTIONAL_RANGES:
+            remaining = deadline - monotonic()
+            if not self.is_connected or remaining <= 0:
+                break
+            if monotonic() < self._retry_after.get(start, 0):
+                continue
+            try:
+                words = await asyncio.wait_for(self.read_registers(start, count), remaining)
+            except Exception as err:
+                _LOGGER.debug("Optional FC03 %s failed: %s", start, err)
+                words = None
+            if words is None or len(words) != count:
+                self._retry_after[start] = monotonic() + 900
+                continue
+            raw_data.update(enumerate(words, start))
         return self._parse_data(raw_data)
 
     def _parse_data(self, raw_data: dict[int, int]) -> dict[str, Any]:

@@ -7,11 +7,12 @@ from homeassistant.components.sensor import SensorDeviceClass, SensorEntity, Sen
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import PERCENTAGE, UnitOfTemperature, EntityCategory
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN, ROOM_IDS, ROOM_NAMES
+from .const import DOMAIN, ROOM_IDS
 from .coordinator import HVACDataCoordinator
-from .registers import DIAGNOSTICS, REGISTERS, ROOMS
+from .registers import DIAGNOSTICS, REGISTERS, ROOMS, VERIFIED, display_name
 
 try:
     from homeassistant.const import UnitOfDensity, UnitOfRatio
@@ -25,6 +26,21 @@ else:
     CO2_UNIT = UnitOfRatio.PARTS_PER_MILLION
 
 _LOGGER = logging.getLogger(__name__)
+
+
+def _enable_verified(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Upgrade only integration-disabled defaults owned by this config entry."""
+    if entry.pref_disable_new_entities:
+        return
+    registry = er.async_get(hass)
+    for address in VERIFIED:
+        entity_id = registry.async_get_entity_id("sensor", DOMAIN, f"hvac_diag_{address}")
+        if not entity_id:
+            continue
+        current = registry.async_get(entity_id)
+        if (current.config_entry_id == entry.entry_id
+                and current.disabled_by == er.RegistryEntryDisabler.INTEGRATION):
+            registry.async_update_entity(entity_id, disabled_by=None)
 
 
 async def async_setup_entry(
@@ -55,7 +71,7 @@ async def async_setup_entry(
     
     # Room sensors (扩展)
     for room_id in ROOM_IDS:
-        room_name = ROOM_NAMES.get(room_id, room_id)
+        room_name = display_name(entry.options, room_id)
         entities.extend([
             HVACRoomSensor(coordinator, room_id, "temp", f"{room_name}温度", SensorDeviceClass.TEMPERATURE, UnitOfTemperature.CELSIUS),
             HVACRoomSensor(coordinator, room_id, "humidity", f"{room_name}湿度", SensorDeviceClass.HUMIDITY, PERCENTAGE),
@@ -64,13 +80,28 @@ async def async_setup_entry(
             HVACRoomSensor(coordinator, room_id, "design_temp", f"{room_name}设计基准温", SensorDeviceClass.TEMPERATURE, UnitOfTemperature.CELSIUS),
         ])
     
-    entities.extend(HVACDiagnosticSensor(coordinator, addr) for addr in DIAGNOSTICS)
-    for room in ROOMS.values():
+    _enable_verified(hass, entry)
+    labels = {}
+    for room_id, room in ROOMS.items():
         group = room["temp"]
+        prefix = f"{group} 组"
+        if (name := display_name(entry.options, room_id)) != room["name"]:
+            prefix += name
         for key, label in (("temp", "实温"), ("setpoint", "目标温度")):
-            entities.append(HVACDiagnosticSensor(
-                coordinator, room[key], f"{group} 组{label}"
-            ))
+            entities.append(HVACDiagnosticSensor(coordinator, room[key], prefix + label))
+        labels[room["demand_candidate"]] = prefix + "需求候选"
+        entities.extend([
+            ObservationSensor(coordinator, f"delta_{group}", prefix + "目标减实温", "°C"),
+            ObservationSensor(coordinator, f"warming_{group}", prefix + "两小时回温提示"),
+        ])
+
+    for addr in DIAGNOSTICS:
+        entities.append(HVACDiagnosticSensor(coordinator, addr, labels.get(addr)))
+    entities.extend([
+        ObservationSensor(coordinator, "pressure", "冷媒压差（高侧减低侧）", "bar"),
+        ObservationSensor(coordinator, "seconds", "1048 本次加载非零时长", "s"),
+        ObservationSensor(coordinator, "starts", "1048 本次加载非零启动次数", "次"),
+    ])
 
     # Connection status sensor
     entities.append(HVACConnectionSensor(coordinator))
@@ -207,12 +238,12 @@ class HVACDiagnosticSensor(SensorEntity):
 
     _attr_has_entity_name = True
     _attr_entity_category = EntityCategory.DIAGNOSTIC
-    _attr_entity_registry_enabled_default = False
     _attr_should_poll = False
 
     def __init__(self, coordinator: HVACDataCoordinator, address: int, label: str | None = None):
         self.coordinator = coordinator
         self._address = address
+        self._attr_entity_registry_enabled_default = address in VERIFIED
         info = REGISTERS[address]
         self._attr_unique_id = {
             1048: "hvac_register_1048",
@@ -227,7 +258,7 @@ class HVACDiagnosticSensor(SensorEntity):
         }.get(unit)
         # Avoid recording codes and unverified candidates as measurements.
         self._attr_state_class = (
-            SensorStateClass.MEASUREMENT if unit and address != 1161 else None
+            SensorStateClass.MEASUREMENT if unit and address in VERIFIED else None
         )
 
     @property
@@ -258,6 +289,41 @@ class HVACDiagnosticSensor(SensorEntity):
         if raw is not None and self._address == 1050:
             attrs["zero_1048_indicator_bit0"] = raw & 1
         return attrs
+
+    @property
+    def available(self) -> bool:
+        return self.coordinator.last_update_success and self.native_value is not None
+
+    async def async_added_to_hass(self) -> None:
+        self.async_on_remove(
+            self.coordinator.async_add_listener(self.async_write_ha_state)
+        )
+
+
+class ObservationSensor(SensorEntity):
+    """Expose a computed value from one coordinator snapshot."""
+
+    _attr_has_entity_name = True
+    _attr_entity_category = EntityCategory.DIAGNOSTIC
+    _attr_should_poll = False
+    _attr_entity_registry_enabled_default = True
+
+    def __init__(self, coordinator, key: str, name: str, unit: str | None = None):
+        self.coordinator = coordinator
+        self._key = key
+        self._attr_unique_id = f"hvac_observation_{key}"
+        self._attr_name = name
+        self._attr_native_unit_of_measurement = unit
+        if key.startswith("delta_") or key == "pressure":
+            self._attr_state_class = SensorStateClass.MEASUREMENT
+        if key.startswith("warming_"):
+            self._attr_extra_state_attributes = {"verification": "条件性趋势提示，不能判定故障"}
+        elif key in ("seconds", "starts"):
+            self._attr_extra_state_attributes = {"verification": "仅统计原字，不能确认设备启停"}
+
+    @property
+    def native_value(self):
+        return (self.coordinator.data or {}).get("observations", {}).get(self._key)
 
     @property
     def available(self) -> bool:

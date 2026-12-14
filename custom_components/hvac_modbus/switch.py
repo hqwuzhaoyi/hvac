@@ -8,7 +8,8 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN, ROOM_IDS, ROOM_NAMES
+from .const import DOMAIN, ROOM_IDS
+from .registers import display_name
 from .coordinator import HVACDataCoordinator
 
 _LOGGER = logging.getLogger(__name__)
@@ -33,7 +34,7 @@ async def async_setup_entry(
     
     # 新增房间辐射开关
     for room_id in ROOM_IDS:
-        room_name = ROOM_NAMES.get(room_id, room_id)
+        room_name = display_name(entry.options, room_id)
         entities.append(HVACRoomRadiantSwitch(coordinator, modbus, room_id, room_name))
     
     async_add_entities(entities)

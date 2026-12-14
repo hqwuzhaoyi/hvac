@@ -9,6 +9,7 @@ from homeassistant import config_entries
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResult
 
+from .registers import ROOMS, display_name, room_option
 from .modbus import HVACModbusClient, HVACModbusError
 from .const import (
     CONF_HOST,
@@ -107,20 +108,32 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
     async def async_step_init(
         self, user_input: dict[str, Any] | None = None
     ) -> FlowResult:
-        """Manage the options."""
-        if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
-        
+        """Keep options from other versions and validate the full effective map."""
         options = self._config_entry.options
-        
+        values = dict(options)
+        errors = {}
+        if user_input is not None:
+            values.update(user_input)
+            seen = set()
+            for room_id in ROOMS:
+                key = room_option(room_id)
+                name = display_name(values, room_id).strip()
+                if not name:
+                    errors[key] = "empty_name"
+                elif name.casefold() in seen:
+                    errors[key] = "duplicate_name"
+                seen.add(name.casefold())
+                values[key] = name
+            if not errors:
+                return self.async_create_entry(title="", data=values)
+
+        interval = self._config_entry.data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
+        fields = {
+            vol.Optional(CONF_SCAN_INTERVAL, default=values.get(CONF_SCAN_INTERVAL, interval)):
+                vol.All(int, vol.Range(min=1)),
+        }
+        for room_id in ROOMS:
+            fields[vol.Required(room_option(room_id), default=display_name(values, room_id))] = str
         return self.async_show_form(
-            step_id="init",
-            data_schema=vol.Schema(
-                {
-                    vol.Optional(
-                        CONF_SCAN_INTERVAL,
-                        default=options.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL),
-                    ): int,
-                }
-            ),
+            step_id="init", data_schema=vol.Schema(fields), errors=errors,
         )

@@ -38,7 +38,7 @@ with patch.dict(sys.modules):
     )
     sys.modules["pymodbus.exceptions"] = stub("exceptions", ModbusException=Exception)
     from custom_components.hvac_modbus import (
-        climate, coordinator, modbus, number, registers, select, sensor, switch,
+        climate, coordinator, modbus, number, observations, registers, select, sensor, switch,
     )
 
 
@@ -49,7 +49,7 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.co.modbus = self.client
         self.co.async_request_refresh = AsyncMock()
         self.co.data = self.client._parse_data({})
-        entry = SimpleNamespace(entry_id="test")
+        entry = SimpleNamespace(entry_id="test", options={}, pref_disable_new_entities=False)
         hass = SimpleNamespace(data={"hvac_modbus": {"test": {
             "modbus": self.client, "coordinator": self.co,
         }}})
@@ -92,6 +92,8 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
                 return None
             return [int(start + i == 1041) for i in range(count)]
 
+        self.client._connected = True
+        self.client._client = MagicMock(connected=True)
         self.client.read_registers = read
         with self.assertLogs(modbus.__name__, "WARNING") as logs:
             self.co.data = await self.client.read_all_data()
@@ -104,7 +106,7 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.entities["hvac_living_room_climate"].hvac_mode)
         self.assertIsNone(self.entities["hvac_system_power"].is_on)
         self.assertTrue(self.entities["hvac_living_room_temp"].available)
-        failed.update((1085, 1133, 1161))
+        failed.update((1085, 1133, 1161, *(a for a, _ in registers.OPTIONAL_RANGES)))
         with self.assertLogs(modbus.__name__, "WARNING"):
             self.co.data = await self.client.read_all_data()
         self.assertIsNone(self.co.data["rooms"][0]["radiant"])
@@ -112,12 +114,14 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(self.co.data["kitchen"]["radiant"])
         for key, entity in self.entities.items():
             self.assertEqual(entity.available, key in {
-                "hvac_heating_setpoint", "hvac_cooling_setpoint", "hvac_connection_status",
+                "hvac_heating_setpoint", "hvac_cooling_setpoint", "hvac_connection_status", "hvac_diag_1069",
             }, key)
         failed.clear()
+        self.client._retry_after.clear()
         self.co.data = await self.client.read_all_data()
         for key, entity in self.entities.items():
-            self.assertTrue(entity.available, key)
+            if not isinstance(entity, sensor.ObservationSensor):
+                self.assertTrue(entity.available, key)
         self.assertIs(self.entities["hvac_system_power"].is_on, False)
 
     async def test_fc03_timeout(self):
@@ -200,10 +204,10 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
         ])
         for addr, info in registers.DIAGNOSTICS.items():
             self.assertEqual(info["rw"], "RO")
-            self.assertTrue(any(start <= addr < start + n for start, n in registers.REGISTER_RANGES))
+            self.assertTrue(any(start <= addr < start + n for start, n in (*registers.REGISTER_RANGES, *registers.OPTIONAL_RANGES)))
         for entity in self.entities.values():
             if isinstance(entity, sensor.HVACDiagnosticSensor):
-                self.assertFalse(entity._attr_entity_registry_enabled_default)
+                self.assertEqual(entity._attr_entity_registry_enabled_default, entity._address in registers.VERIFIED)
                 self.assertFalse(entity._attr_should_poll)
                 if not entity._attr_native_unit_of_measurement or entity._address == 1161:
                     self.assertIsNone(entity._attr_state_class)
@@ -222,6 +226,20 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(self.entities[f"hvac_diag_{target}"].available)
 
     async def test_controls(self):
+        # Exercise every existing control with non-default presentation labels.
+        entry = SimpleNamespace(entry_id="test", options={
+            f"room_name_{group}": f"区域{index}"
+            for index, group in enumerate((1085, 1095, 1105, 1117))
+        })
+        hass = SimpleNamespace(data={"hvac_modbus": {"test": {
+            "modbus": self.client, "coordinator": self.co,
+        }}})
+        mapped = []
+        for platform in (climate, switch):
+            await platform.async_setup_entry(hass, entry, mapped.extend)
+        for entity in mapped:
+            self.assertIn(entity._attr_unique_id, self.entities)
+            self.entities[entity._attr_unique_id] = entity
         wire = self.client._client = MagicMock(connected=True)
         self.client._connected = True
         wire.write_register = AsyncMock(return_value=SimpleNamespace(isError=lambda: False))
@@ -262,3 +280,133 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
             check(1041, value)
             self.co.data = self.client._parse_data({1041: value})
             self.assertEqual(entity.current_option, label)
+
+
+class ObservationTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.client = modbus.HVACModbusClient("offline.invalid")
+        self.client._connected = True
+        self.client._client = MagicMock(connected=True)
+        self.obs = observations.Observations(60)
+        self.raw = {1033: 1, 1034: 1, 1041: 2, 1062: 350, 1048: 0,
+                    1085: 200, 1094: 46, 1093: 1, 1095: 250, 1104: 44, 1103: 1}
+
+    def tick(self, now):
+        return self.obs.update(self.client._parse_data(self.raw), now)
+
+    def test_session(self):
+        self.raw[1048] = 5
+        self.assertEqual(self.tick(86340)["starts"], 0)
+        self.raw[1048] = 7
+        self.assertEqual(self.tick(86400)["seconds"], 60)
+        self.raw[1048] = 0
+        self.assertEqual(self.tick(86460)["seconds"], 60)
+        self.raw[1048] = 5
+        self.assertEqual(self.tick(86520)["starts"], 1)
+        del self.raw[1048]
+        self.assertNotIn("starts", self.tick(86580))
+        self.raw[1048] = 5
+        self.assertEqual(self.tick(86640)["seconds"], 60)
+        self.raw[1048] = 0
+        self.tick(86700)
+        self.raw[1048] = 5
+        self.assertEqual(self.tick(88000)["starts"], 1)
+        self.obs = observations.Observations(60)
+        self.assertEqual(self.tick(88060)["starts"], 0)
+        self.assertEqual(self.tick(88120)["seconds"], 60)
+
+    def test_warming(self):
+        self.raw.update({1163: 202, 1165: 151})
+        for now in range(0, 7200, 60):
+            result = self.tick(now)
+            self.assertNotIn("warming_1085", result)
+        self.assertEqual(result["pressure"], -5.1)
+        self.assertEqual(result["delta_1085"], 3)
+        self.assertEqual(result["delta_1095"], -3)
+        del self.raw[1165]
+        result = self.tick(7200)
+        self.assertNotIn("pressure", result)
+        self.assertNotIn("warming_1095", result)
+        self.assertEqual(result["warming_1085"], "回温偏慢")
+        self.raw[1085] = 203
+        self.assertEqual(self.tick(7260)["warming_1085"], "已回升")
+        self.assertNotIn("warming_1085", self.tick(8000))
+
+    def test_breaks(self):
+        for address, value in ((1033, 0), (1041, 1), (1034, 0), (1093, 0),
+                               (1094, 45), (1062, 355), (1085, 225), (1085, 65535),
+                               (1094, None), (1085, None), (1062, None), (1041, None)):
+            with self.subTest(address=address, value=value):
+                previous = self.raw[address]
+                for now in range(0, 7200, 60):
+                    self.tick(now)
+                self.raw[address] = value
+                self.assertNotIn("warming_1085", self.tick(7200))
+                self.raw[address] = previous
+                self.assertNotIn("warming_1085", self.tick(7260))
+
+    def test_sparse_or_disconnected(self):
+        self.obs = observations.Observations(600)
+        for now in range(0, 7800, 600):
+            self.assertNotIn("warming_1085", self.tick(now))
+        self.client._connected = False
+        self.assertEqual(self.tick(7260), {})
+        self.client._connected = True
+        self.raw[1048] = 1
+        self.assertEqual(self.tick(7320)["starts"], 0)
+
+    async def test_coordinator(self):
+        co = coordinator.HVACDataCoordinator.__new__(coordinator.HVACDataCoordinator)
+        co.modbus, co.observations = self.client, self.obs
+        self.client.read_all_data = AsyncMock(side_effect=[
+            self.client._parse_data(self.raw), TimeoutError(), self.client._parse_data({1048: 1}),
+        ])
+        with patch.object(observations, "monotonic", side_effect=[1, 61]):
+            self.assertEqual((await co._async_update_data())["observations"]["starts"], 0)
+            with self.assertLogs(coordinator.__name__, "ERROR"), self.assertRaises(Exception):
+                await co._async_update_data()
+            self.assertEqual((await co._async_update_data())["observations"]["starts"], 0)
+
+    async def test_legacy_controller(self):
+        async def legacy(address, count, device_id):
+            if (address, count) in registers.OPTIONAL_RANGES:
+                raise TimeoutError("unsupported")
+            return SimpleNamespace(isError=lambda: False, registers=[210] * count)
+
+        self.client._client.read_holding_registers = AsyncMock(side_effect=legacy)
+        self.client._reconnect = AsyncMock(return_value=False)
+        data = await self.client.read_all_data()
+        self.assertTrue(data["connected"])
+        self.assertEqual(data["rooms"][0]["temp"], 21)
+        self.assertEqual(self.obs.update(data, 1)["pressure"], 0)
+        self.client._reconnect.assert_not_awaited()
+
+    async def test_optional_blocks(self):
+        calls = []
+
+        async def read(start, count):
+            calls.append((start, count))
+            if start == 1057:
+                raise TimeoutError()
+            if start == 1135:
+                return [1]
+            return [210] * count
+
+        self.client.read_registers = read
+        data = await self.client.read_all_data()
+        self.assertEqual(calls, registers.REGISTER_RANGES + list(registers.OPTIONAL_RANGES))
+        self.assertEqual(data["rooms"][0]["temp"], 21)
+        diag = data["registers"]["diagnostics"]
+        for addr in (1057, *range(1135, 1141)):
+            self.assertNotIn(addr, diag)
+        for addr in (1060, 1061, 1069, 1134, 1143, 1152, 1166):
+            self.assertEqual(diag[addr]["raw"], 210)
+            self.assertEqual(diag[addr]["value"], 210 if addr in (1134, 1143) else 21)
+        calls.clear()
+        await self.client.read_all_data()
+        self.assertNotIn((1057, 1), calls)
+        self.assertNotIn((1135, 6), calls)
+        with self.assertLogs(modbus.__name__, "ERROR"):
+            for addr in registers.CANDIDATES:
+                self.assertFalse(await self.client.write_register(addr, 1))
+        self.client._client.write_register.assert_not_called()

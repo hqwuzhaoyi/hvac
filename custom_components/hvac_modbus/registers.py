@@ -87,7 +87,7 @@ REGISTERS = {
     1168: {"name": "面板加湿开关", "unit": "", "rw": "RW", "scaling": 1, "desc": "1:开 0:关", "group": "fresh_air"},
 }
 
-# 只读诊断复用已有 FC03 数据块，按地址独立于旧实体及控制分组。
+# 只读诊断按地址独立于旧实体及控制分组。
 def _diagnostic(name, desc, unit="", scaling=1):
     return {
         "name": name, "desc": desc, "group": "diagnostics", "rw": "RO",
@@ -116,15 +116,44 @@ DIAGNOSTICS = {
     1112: _diagnostic("1105 组需求候选", "原值，不能判定阀位"),
     1122: _diagnostic("1117 组需求候选", "原值，不能判定阀位"),
 }
+# Candidate units/scales are hypotheses, excluded from long-term statistics.
+CANDIDATES = {
+    **{addr: _diagnostic("慢变温度候选", "低置信，测点与用途未确认", "°C", 0.1)
+       for addr in (1057, 1060, 1166)},
+    1061: _diagnostic("环温候选", "低置信，位置未确认", "°C", 0.1),
+    1069: _diagnostic("设定镜像候选", "低置信，来源未确认，不用于反馈", "°C", 0.1),
+    1143: _diagnostic("联动候选原字", "低置信，关联与方向未确认"),
+    1152: _diagnostic("平均湿度候选", "低置信，范围和算法未确认", "%", 0.1),
+    **{addr: _diagnostic("通道原字", "低置信，通道用途和对应区域未确认")
+       for addr in range(1134, 1141)},
+}
+DIAGNOSTICS.update(CANDIDATES)
 REGISTERS.update(DIAGNOSTICS)
+
+# Only probe gaps after finishing the original five blocks.
+OPTIONAL_RANGES = ((1057, 1), (1060, 2), (1135, 6), (1143, 1), (1152, 1))
+
 
 # 房间配置（统一使用面板寄存器作为主控制）
 ROOMS = {
-    "living_room": {"name": "客厅", "temp": 1085, "humidity": 1087, "dew_point": 1088, "setpoint": 1094, "radiant": 1093, "design_temp": 1086},
-    "master_bedroom": {"name": "主卧", "temp": 1095, "humidity": 1097, "dew_point": 1098, "setpoint": 1104, "radiant": 1103, "design_temp": 1096},
-    "second_bedroom": {"name": "次卧", "temp": 1105, "humidity": 1107, "dew_point": 1108, "setpoint": 1113, "radiant": 1114, "design_temp": 1106},
-    "study_room": {"name": "书房", "temp": 1117, "humidity": 1119, "dew_point": 1120, "setpoint": 1115, "radiant": 1116, "design_temp": 1118},
+    "living_room": {"name": "客厅", "temp": 1085, "demand_candidate": 1091, "humidity": 1087, "dew_point": 1088, "setpoint": 1094, "radiant": 1093, "design_temp": 1086},
+    "master_bedroom": {"name": "主卧", "temp": 1095, "demand_candidate": 1100, "humidity": 1097, "dew_point": 1098, "setpoint": 1104, "radiant": 1103, "design_temp": 1096},
+    "second_bedroom": {"name": "次卧", "temp": 1105, "demand_candidate": 1112, "humidity": 1107, "dew_point": 1108, "setpoint": 1113, "radiant": 1114, "design_temp": 1106},
+    "study_room": {"name": "书房", "temp": 1117, "demand_candidate": 1122, "humidity": 1119, "dew_point": 1120, "setpoint": 1115, "radiant": 1116, "design_temp": 1118},
 }
+
+VERIFIED = {1029, 1030, 1045, 1046, 1162, 1163, 1164, 1165} | {
+    room[key] for room in ROOMS.values() for key in ("temp", "setpoint")
+}
+
+
+def room_option(room_id: str) -> str:
+    return f"room_name_{ROOMS[room_id]['temp']}"
+
+
+def display_name(options, room_id: str) -> str:
+    return options.get(room_option(room_id), ROOMS[room_id]["name"])
+
 
 # 分组名称
 GROUP_NAMES = {
