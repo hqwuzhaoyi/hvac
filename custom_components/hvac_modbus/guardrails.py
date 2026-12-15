@@ -27,6 +27,7 @@ from .const import (
     HARD_HEATING_MIN_TEMP,
     HARD_ROOM_MAX_TEMP,
     HARD_ROOM_MIN_TEMP,
+    TEMPERATURE_STEP,
 )
 from .registers import ROOMS, scale_value
 
@@ -123,22 +124,34 @@ TEMPERATURE_OPTION_GROUPS: tuple[_TemperatureOptionGroup, ...] = (
 
 
 def _parse_finite_float(value: Any, *, allow_str: bool = False) -> float | None:
-    """Parse value as a finite float, rejecting booleans, None, NaN, and inf."""
+    """Parse value as a finite float, rejecting booleans, None, NaN, inf, and overflows."""
     if value is None or isinstance(value, bool):
         return None
     if isinstance(value, (int, float)):
-        parsed = float(value)
+        try:
+            parsed = float(value)
+        except OverflowError:
+            return None
     elif allow_str and isinstance(value, str):
         stripped = value.strip()
         if not stripped:
             return None
         try:
             parsed = float(stripped)
-        except ValueError:
+        except (ValueError, OverflowError):
             return None
     else:
         return None
     return parsed if math.isfinite(parsed) else None
+
+
+def _snap_temperature_step(value: float) -> float | None:
+    """Return value snapped to the 0.5°C grid if aligned within float tolerance."""
+    steps = value / TEMPERATURE_STEP
+    nearest = round(steps)
+    if not math.isclose(steps, nearest, rel_tol=0.0, abs_tol=1e-6):
+        return None
+    return nearest * TEMPERATURE_STEP
 
 
 def _validate_group_bounds(
@@ -147,7 +160,7 @@ def _validate_group_bounds(
     *,
     allow_str: bool,
 ) -> tuple[TemperatureBounds | None, dict[str, str]]:
-    """Validate one guardrail group against hard limits and min < max."""
+    """Validate one guardrail group against hard limits, 0.5°C grid, and min < max."""
     errors: dict[str, str] = {}
     raw_min = options.get(spec.min_key, spec.default_min)
     raw_max = options.get(spec.max_key, spec.default_max)
@@ -160,7 +173,11 @@ def _validate_group_bounds(
         elif parsed < spec.hard_min or parsed > spec.hard_max:
             errors[key] = spec.range_error_key
         else:
-            parsed_values[key] = parsed
+            snapped = _snap_temperature_step(parsed)
+            if snapped is None:
+                errors[key] = "invalid_temperature_step"
+            else:
+                parsed_values[key] = snapped
 
     if errors:
         return None, errors

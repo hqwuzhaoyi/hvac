@@ -1,9 +1,27 @@
 {
+  "config": {
+    "step": {
+      "user": {
+        "title": "连接 HVAC Modbus 设备",
+        "description": "输入 Modbus TCP 连接参数及轮询间隔。",
+        "data": {
+          "host": "主机地址",
+          "port": "Modbus 端口",
+          "slave_id": "从机 ID",
+          "scan_interval": "轮询间隔（秒）"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "无法连接到 Modbus 设备，请检查主机地址、端口、从机 ID 与网络连通性",
+      "unknown": "发生未知错误，请查看 Home Assistant 日志"
+    }
+  },
   "options": {
     "step": {
       "init": {
         "title": "轮询、房间显示名与温度护栏",
-        "description": "按实温寄存器分组。保留预填名称即可沿用现有配置。改名不改变控制地址，实体自定义名称优先。温度护栏会在硬安全边界内强制校验下限小于上限。",
+        "description": "按实温寄存器分组。保留预填名称即可沿用现有配置。改名不改变控制地址，实体自定义名称优先。温度护栏须为 0.5°C 步进并在硬安全边界内满足下限小于上限。",
         "data": {
           "scan_interval": "轮询间隔（秒）",
           "room_name_1085": "1085 组显示名",
@@ -23,6 +41,7 @@
       "empty_name": "请输入非空房间名",
       "duplicate_name": "房间名不能重复",
       "invalid_temperature": "请输入有效的有限温度数值",
+      "invalid_temperature_step": "温度限值必须为 0.5°C 的整数倍",
       "heating_temp_out_of_range": "制热供水允许范围为 25.0–45.0°C",
       "cooling_temp_out_of_range": "制冷供水允许范围为 12.0–30.0°C",
       "room_temp_out_of_range": "房间目标允许范围为 10.0–32.0°C",

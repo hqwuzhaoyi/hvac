@@ -10,6 +10,17 @@ from homeassistant.const import UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
+try:
+    from homeassistant.const import ATTR_TEMPERATURE as _HA_ATTR_TEMPERATURE
+except ImportError:
+    ATTR_TEMPERATURE = "temperature"
+else:
+    ATTR_TEMPERATURE = (
+        _HA_ATTR_TEMPERATURE
+        if isinstance(_HA_ATTR_TEMPERATURE, str)
+        else "temperature"
+    )
+
 from .const import (
     DEFAULT_ROOM_MAX_TEMP,
     DEFAULT_ROOM_MIN_TEMP,
@@ -142,9 +153,10 @@ class HVACRoomClimate(ClimateEntity):
 
     async def async_set_temperature(self, **kwargs: Any) -> None:
         """Set new target temperature."""
-        temperature = kwargs.get("temperature")
-        if temperature is None:
+        if ATTR_TEMPERATURE not in kwargs:
             return
+
+        temperature = kwargs[ATTR_TEMPERATURE]
 
         address = ROOMS[self._room_id]["setpoint"]
         try:

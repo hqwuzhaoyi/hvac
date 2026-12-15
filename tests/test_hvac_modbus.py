@@ -138,6 +138,7 @@ with patch.dict(sys.modules):
         sys.modules["homeassistant.components." + platform] = module
     sys.modules["homeassistant.components.climate"].ClimateEntity.native_temperature_unit = "°C"
     sys.modules["homeassistant.components.number"].NumberMode = _NumberMode
+    sys.modules["homeassistant.const"].ATTR_TEMPERATURE = "temperature"
     exceptions_mod = stub("homeassistant.exceptions", ServiceValidationError=_ServiceValidationError)
     sys.modules["homeassistant.exceptions"] = exceptions_mod
     config_entries_mod = stub(
@@ -632,7 +633,7 @@ class TemperatureGuardrailsTest(unittest.IsolatedAsyncioTestCase):
             )
 
     async def test_hard_interception_blocks_all_invalid_writes(self):
-        invalid_temps_heating = [29.9, 29.5, 40.1, 41.0, float("nan"), float("inf"), float("-inf"), True, False, None]
+        invalid_temps_heating = [29.9, 29.5, 40.1, 41.0, float("nan"), float("inf"), float("-inf"), True, False, None, 10**400, -10**400]
         for value in invalid_temps_heating:
             with self.subTest(target="heating_entity", value=value):
                 with self.assertLogs(number.__name__, "WARNING"), self.assertRaises(_ServiceValidationError):
@@ -644,13 +645,13 @@ class TemperatureGuardrailsTest(unittest.IsolatedAsyncioTestCase):
                     await self.client.set_heating_setpoint(value)
                 self.wire.write_register.assert_not_called()
 
-        for raw in (299, 401, 65500, -1, 70000, True):
+        for raw in (299, 401, 65500, -1, 70000, True, 10**400, -10**400):
             with self.subTest(target="heating_raw", raw=raw):
                 with self.assertLogs(modbus.__name__, "WARNING"), self.assertRaises(ValueError):
                     await self.client.write_register(1062, raw)
                 self.wire.write_register.assert_not_called()
 
-        invalid_temps_cooling = [14.9, 13.0, 25.1, 26.0, float("nan"), float("inf"), float("-inf"), True, False]
+        invalid_temps_cooling = [14.9, 13.0, 25.1, 26.0, float("nan"), float("inf"), float("-inf"), True, False, None, 10**400, -10**400]
         for value in invalid_temps_cooling:
             with self.subTest(target="cooling_entity", value=value):
                 with self.assertLogs(number.__name__, "WARNING"), self.assertRaises(_ServiceValidationError):
@@ -662,7 +663,7 @@ class TemperatureGuardrailsTest(unittest.IsolatedAsyncioTestCase):
                     await self.client.set_cooling_setpoint(value)
                 self.wire.write_register.assert_not_called()
 
-        for raw in (149, 251, 65500, -1, 70000, False):
+        for raw in (149, 251, 65500, -1, 70000, False, 10**400):
             with self.subTest(target="cooling_raw", raw=raw):
                 with self.assertLogs(modbus.__name__, "WARNING"), self.assertRaises(ValueError):
                     await self.client.write_register(1066, raw)
@@ -671,7 +672,12 @@ class TemperatureGuardrailsTest(unittest.IsolatedAsyncioTestCase):
         for room_id, room_cfg in registers.ROOMS.items():
             addr = room_cfg["setpoint"]
             room_entity = self.entities[f"hvac_{room_id}_climate"]
-            for value in (15.5, 10.0, 28.5, 30.0, float("nan"), float("inf"), float("-inf"), True):
+            # Missing temperature kwarg (e.g. mode-only call) is a benign no-op.
+            await room_entity.async_set_temperature()
+            await room_entity.async_set_temperature(hvac_mode="heat")
+            self.wire.write_register.assert_not_called()
+            self.co.async_request_refresh.assert_not_awaited()
+            for value in (15.5, 10.0, 28.5, 30.0, float("nan"), float("inf"), float("-inf"), True, None, 10**400, -10**400):
                 with self.subTest(target="room_entity", room_id=room_id, value=value):
                     with self.assertLogs(climate.__name__, "WARNING"), self.assertRaises(_ServiceValidationError):
                         await room_entity.async_set_temperature(temperature=value)
@@ -681,7 +687,7 @@ class TemperatureGuardrailsTest(unittest.IsolatedAsyncioTestCase):
                     with self.assertLogs(modbus.__name__, "WARNING"), self.assertRaises(ValueError):
                         await self.client.set_room_setpoint(room_id, value)
                     self.wire.write_register.assert_not_called()
-            for raw in (31, 57, 65500, -5):
+            for raw in (31, 57, 65500, -5, 10**400):
                 with self.subTest(target="room_raw", addr=addr, raw=raw):
                     with self.assertLogs(modbus.__name__, "WARNING"), self.assertRaises(ValueError):
                         await self.client.write_register(addr, raw)
@@ -701,7 +707,15 @@ class TemperatureGuardrailsTest(unittest.IsolatedAsyncioTestCase):
             )
             self.wire.write_register.reset_mock()
 
-        for temp, expected_raw in ((30.0, 300), (30.1, 301), (40.0, 400)):
+        # Direct unscale_value rounding checks (non-grid and negative inputs).
+        self.assertEqual(registers.unscale_value(30.15, 1062), 301)
+        self.assertEqual(registers.unscale_value(30.25, 1062), 302)
+        self.assertEqual(registers.unscale_value(-1.2, 1062), -12)
+        self.assertEqual(registers.unscale_value(22.25, 1094), 44)
+        self.assertEqual(registers.unscale_value(22.75, 1094), 46)
+        self.assertEqual(registers.unscale_value(-1.25, 1094), -2)
+
+        for temp, expected_raw in ((30.0, 300), (30.1, 301), (30.15, 301), (40.0, 400)):
             await self.entities["hvac_heating_setpoint"].async_set_native_value(temp)
             check(1062, expected_raw)
 
@@ -715,6 +729,14 @@ class TemperatureGuardrailsTest(unittest.IsolatedAsyncioTestCase):
             for temp, expected_raw in ((16.0, 32), (28.0, 56)):
                 await entity.async_set_temperature(temperature=temp)
                 check(addr, expected_raw)
+
+        await self.client.set_room_setpoint("living_room", 22.25)
+        check(1094, 44)
+        await self.client.set_room_setpoint("living_room", 22.75)
+        check(1094, 46)
+        with self.assertLogs(modbus.__name__, "WARNING"), self.assertRaises(ValueError):
+            await self.client.set_heating_setpoint(-1.2)
+        self.wire.write_register.assert_not_called()
 
         # Non-temperature fan speed remains untouched.
         await self.entities["hvac_fan_speed"].async_set_native_value(0)
@@ -784,6 +806,13 @@ class TemperatureGuardrailsTest(unittest.IsolatedAsyncioTestCase):
             ({const.CONF_COOLING_MAX_TEMP: float("inf")}, const.CONF_COOLING_MAX_TEMP, "invalid_temperature"),
             ({const.CONF_ROOM_MIN_TEMP: True}, const.CONF_ROOM_MIN_TEMP, "invalid_temperature"),
             ({const.CONF_ROOM_MAX_TEMP: "not-a-number"}, const.CONF_ROOM_MAX_TEMP, "invalid_temperature"),
+            ({const.CONF_HEATING_MIN_TEMP: 10**400}, const.CONF_HEATING_MIN_TEMP, "invalid_temperature"),
+            ({const.CONF_HEATING_MAX_TEMP: str(10**400)}, const.CONF_HEATING_MAX_TEMP, "invalid_temperature"),
+            ({const.CONF_COOLING_MIN_TEMP: 15.2}, const.CONF_COOLING_MIN_TEMP, "invalid_temperature_step"),
+            ({const.CONF_HEATING_MIN_TEMP: 30.01}, const.CONF_HEATING_MIN_TEMP, "invalid_temperature_step"),
+            ({const.CONF_HEATING_MAX_TEMP: 30.04}, const.CONF_HEATING_MAX_TEMP, "invalid_temperature_step"),
+            ({const.CONF_ROOM_MIN_TEMP: 22.1}, const.CONF_ROOM_MIN_TEMP, "invalid_temperature_step"),
+            ({const.CONF_ROOM_MAX_TEMP: 22.4}, const.CONF_ROOM_MAX_TEMP, "invalid_temperature_step"),
         ]
         for overrides, err_key, err_code in bad_cases:
             with self.subTest(overrides=overrides):
@@ -791,6 +820,16 @@ class TemperatureGuardrailsTest(unittest.IsolatedAsyncioTestCase):
                 res = await flow.async_step_init(payload)
                 self.assertEqual(res["type"], "form")
                 self.assertEqual(res["errors"].get(err_key), err_code)
+
+        # Reject off-grid interval pairs on both endpoints at once.
+        for bad_pair in (
+            {const.CONF_ROOM_MIN_TEMP: 22.1, const.CONF_ROOM_MAX_TEMP: 22.4},
+            {const.CONF_HEATING_MIN_TEMP: 30.01, const.CONF_HEATING_MAX_TEMP: 30.04},
+        ):
+            res = await flow.async_step_init({**defaults, **bad_pair})
+            self.assertEqual(res["type"], "form")
+            for k in bad_pair:
+                self.assertEqual(res["errors"].get(k), "invalid_temperature_step")
 
         # Combined room name error and temperature error are both reported together.
         combined = await flow.async_step_init({
@@ -802,22 +841,22 @@ class TemperatureGuardrailsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(combined["errors"]["room_name_1085"], "empty_name")
         self.assertEqual(combined["errors"][const.CONF_HEATING_MAX_TEMP], "heating_temp_out_of_range")
 
-        # Accept valid custom limits within hard boundaries (including numeric strings).
+        # Accept valid 0.5°C-grid custom limits within hard boundaries (including float tolerance & numeric strings).
         custom = {
             **defaults,
-            const.CONF_HEATING_MIN_TEMP: "26.0",
-            const.CONF_HEATING_MAX_TEMP: 44.0,
-            const.CONF_COOLING_MIN_TEMP: 13.0,
-            const.CONF_COOLING_MAX_TEMP: 29.0,
-            const.CONF_ROOM_MIN_TEMP: 12.0,
-            const.CONF_ROOM_MAX_TEMP: 31.0,
+            const.CONF_HEATING_MIN_TEMP: "26.5",
+            const.CONF_HEATING_MAX_TEMP: 43.5 + 1e-7,
+            const.CONF_COOLING_MIN_TEMP: 13.5,
+            const.CONF_COOLING_MAX_TEMP: 28.5,
+            const.CONF_ROOM_MIN_TEMP: 12.5,
+            const.CONF_ROOM_MAX_TEMP: 30.5,
         }
         saved = await flow.async_step_init(custom)
         self.assertEqual(saved["type"], "create_entry")
         self.assertTrue(saved["data"]["legacy"])
         self.assertEqual(saved["data"]["room_name_1085"], "客厅东")
-        self.assertEqual(saved["data"][const.CONF_HEATING_MIN_TEMP], 26.0)
-        self.assertEqual(saved["data"][const.CONF_HEATING_MAX_TEMP], 44.0)
+        self.assertEqual(saved["data"][const.CONF_HEATING_MIN_TEMP], 26.5)
+        self.assertEqual(saved["data"][const.CONF_HEATING_MAX_TEMP], 43.5)
 
         # Verify async_setup_entry wires custom options into HVACModbusClient.
         setup_hass = SimpleNamespace(
@@ -835,47 +874,47 @@ class TemperatureGuardrailsTest(unittest.IsolatedAsyncioTestCase):
              patch.object(hvac_init, "HVACDataCoordinator", MagicMock(return_value=SimpleNamespace(async_config_entry_first_refresh=AsyncMock()))):
             self.assertTrue(await hvac_init.async_setup_entry(setup_hass, setup_entry))
         wired_client = setup_hass.data[const.DOMAIN]["entry_custom"]["modbus"]
-        self.assertEqual(wired_client.temperature_limits.heating, guardrails.TemperatureBounds(26.0, 44.0))
-        self.assertEqual(wired_client.temperature_limits.cooling, guardrails.TemperatureBounds(13.0, 29.0))
-        self.assertEqual(wired_client.temperature_limits.room, guardrails.TemperatureBounds(12.0, 31.0))
+        self.assertEqual(wired_client.temperature_limits.heating, guardrails.TemperatureBounds(26.5, 43.5))
+        self.assertEqual(wired_client.temperature_limits.cooling, guardrails.TemperatureBounds(13.5, 28.5))
+        self.assertEqual(wired_client.temperature_limits.room, guardrails.TemperatureBounds(12.5, 30.5))
 
         # Reload entities and confirm entity + write layers use custom bounds.
         await self._setup_entities(options=saved["data"])
-        self.assertEqual(self.entities["hvac_heating_setpoint"]._attr_native_min_value, 26.0)
-        self.assertEqual(self.entities["hvac_heating_setpoint"]._attr_native_max_value, 44.0)
-        self.assertEqual(self.entities["hvac_cooling_setpoint"]._attr_native_min_value, 13.0)
-        self.assertEqual(self.entities["hvac_cooling_setpoint"]._attr_native_max_value, 29.0)
+        self.assertEqual(self.entities["hvac_heating_setpoint"]._attr_native_min_value, 26.5)
+        self.assertEqual(self.entities["hvac_heating_setpoint"]._attr_native_max_value, 43.5)
+        self.assertEqual(self.entities["hvac_cooling_setpoint"]._attr_native_min_value, 13.5)
+        self.assertEqual(self.entities["hvac_cooling_setpoint"]._attr_native_max_value, 28.5)
         for room_id in registers.ROOMS:
-            self.assertEqual(self.entities[f"hvac_{room_id}_climate"]._attr_min_temp, 12.0)
-            self.assertEqual(self.entities[f"hvac_{room_id}_climate"]._attr_max_temp, 31.0)
+            self.assertEqual(self.entities[f"hvac_{room_id}_climate"]._attr_min_temp, 12.5)
+            self.assertEqual(self.entities[f"hvac_{room_id}_climate"]._attr_max_temp, 30.5)
 
-        await self.entities["hvac_heating_setpoint"].async_set_native_value(44.0)
-        self.wire.write_register.assert_awaited_once_with(address=1062, value=440, device_id=1)
+        await self.entities["hvac_heating_setpoint"].async_set_native_value(43.5)
+        self.wire.write_register.assert_awaited_once_with(address=1062, value=435, device_id=1)
         self.wire.write_register.reset_mock()
 
-        await self.entities["hvac_cooling_setpoint"].async_set_native_value(13.0)
-        self.wire.write_register.assert_awaited_once_with(address=1066, value=130, device_id=1)
+        await self.entities["hvac_cooling_setpoint"].async_set_native_value(13.5)
+        self.wire.write_register.assert_awaited_once_with(address=1066, value=135, device_id=1)
         self.wire.write_register.reset_mock()
 
         for room_id, room_cfg in registers.ROOMS.items():
-            await self.entities[f"hvac_{room_id}_climate"].async_set_temperature(temperature=31.0)
+            await self.entities[f"hvac_{room_id}_climate"].async_set_temperature(temperature=30.5)
             self.wire.write_register.assert_awaited_once_with(
-                address=room_cfg["setpoint"], value=62, device_id=1
+                address=room_cfg["setpoint"], value=61, device_id=1
             )
             self.wire.write_register.reset_mock()
 
         for fn, arg in (
-            (self.entities["hvac_heating_setpoint"].async_set_native_value, 44.5),
-            (self.entities["hvac_cooling_setpoint"].async_set_native_value, 12.5),
+            (self.entities["hvac_heating_setpoint"].async_set_native_value, 44.0),
+            (self.entities["hvac_cooling_setpoint"].async_set_native_value, 13.0),
         ):
             with self.assertLogs(number.__name__, "WARNING"), self.assertRaises(_ServiceValidationError):
                 await fn(arg)
         for room_id in registers.ROOMS:
             with self.assertLogs(climate.__name__, "WARNING"), self.assertRaises(_ServiceValidationError):
-                await self.entities[f"hvac_{room_id}_climate"].async_set_temperature(temperature=31.5)
+                await self.entities[f"hvac_{room_id}_climate"].async_set_temperature(temperature=31.0)
         self.wire.write_register.assert_not_called()
 
-        # Corrupted stored options safely fall back to defaults with warning.
+        # Corrupted or off-grid stored options safely fall back to defaults with warning.
         with self.assertLogs(guardrails.__name__, "WARNING"):
             fallback = guardrails.resolve_temperature_limits({
                 const.CONF_HEATING_MIN_TEMP: 50.0,
@@ -884,6 +923,15 @@ class TemperatureGuardrailsTest(unittest.IsolatedAsyncioTestCase):
                 const.CONF_ROOM_MAX_TEMP: "bad",
             })
         self.assertEqual(fallback, guardrails.TemperatureLimits())
+
+        with self.assertLogs(guardrails.__name__, "WARNING"):
+            off_grid_fallback = guardrails.resolve_temperature_limits({
+                const.CONF_HEATING_MIN_TEMP: 30.01,
+                const.CONF_HEATING_MAX_TEMP: 30.04,
+                const.CONF_ROOM_MIN_TEMP: 22.1,
+                const.CONF_ROOM_MAX_TEMP: 22.4,
+            })
+        self.assertEqual(off_grid_fallback, guardrails.TemperatureLimits())
 
     def test_manifest_and_translations_v221(self):
         pkg_dir = Path(__file__).resolve().parents[1] / "custom_components" / "hvac_modbus"
@@ -895,6 +943,8 @@ class TemperatureGuardrailsTest(unittest.IsolatedAsyncioTestCase):
         zh = json.loads((pkg_dir / "translations" / "zh-Hans.json").read_text(encoding="utf-8"))
         self.assertEqual(strings, en)
 
+        expected_config_keys = {"host", "port", "slave_id", "scan_interval"}
+        expected_config_errors = {"cannot_connect", "unknown"}
         expected_data_keys = {
             "scan_interval",
             "room_name_1085", "room_name_1095", "room_name_1105", "room_name_1117",
@@ -905,11 +955,17 @@ class TemperatureGuardrailsTest(unittest.IsolatedAsyncioTestCase):
         expected_error_keys = {
             "empty_name", "duplicate_name",
             "invalid_temperature",
+            "invalid_temperature_step",
             "heating_temp_out_of_range",
             "cooling_temp_out_of_range",
             "room_temp_out_of_range",
             "min_not_less_than_max",
         }
         for payload in (strings, en, zh):
+            user_step = payload["config"]["step"]["user"]
+            self.assertTrue(user_step["title"].strip())
+            self.assertTrue(user_step["description"].strip())
+            self.assertEqual(set(user_step["data"]), expected_config_keys)
+            self.assertEqual(set(payload["config"]["error"]), expected_config_errors)
             self.assertEqual(set(payload["options"]["step"]["init"]["data"]), expected_data_keys)
             self.assertEqual(set(payload["options"]["error"]), expected_error_keys)

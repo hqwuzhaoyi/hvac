@@ -131,17 +131,30 @@ async def run(path):
     assert bad["errors"] == {"heating_setpoint_max": "heating_temp_out_of_range"}
     bad = await flow.async_configure(bad["flow_id"], user_input={**values, "room_target_min": 25.0, "room_target_max": 20.0})
     assert bad["errors"] == {"room_target_max": "min_not_less_than_max"}
+    bad = await flow.async_configure(bad["flow_id"], user_input={**values, "room_target_min": 22.1, "room_target_max": 22.4})
+    assert bad["errors"] == {
+        "room_target_min": "invalid_temperature_step",
+        "room_target_max": "invalid_temperature_step",
+    }
+    bad = await flow.async_configure(bad["flow_id"], user_input={**values, "heating_setpoint_min": 30.01, "heating_setpoint_max": 30.04})
+    assert bad["errors"] == {
+        "heating_setpoint_min": "invalid_temperature_step",
+        "heating_setpoint_max": "invalid_temperature_step",
+    }
 
     await flow.async_configure(bad["flow_id"], user_input={
         **values,
-        "heating_setpoint_min": 26.0, "heating_setpoint_max": 44.0,
-        "cooling_setpoint_min": 13.0, "cooling_setpoint_max": 29.0,
-        "room_target_min": 12.0, "room_target_max": 31.0,
+        "heating_setpoint_min": 26.5, "heating_setpoint_max": 43.5,
+        "cooling_setpoint_min": 13.5, "cooling_setpoint_max": 28.5,
+        "room_target_min": 12.5, "room_target_max": 30.5,
     })
     await hass.async_block_till_done()
-    assert hass.states.get(after["hvac_heating_setpoint"].entity_id).attributes["max"] == 44.0
-    assert hass.states.get(after["hvac_cooling_setpoint"].entity_id).attributes["min"] == 13.0
-    assert hass.states.get(after["hvac_living_room_climate"].entity_id).attributes["max_temp"] == 31.0
+    assert hass.states.get(after["hvac_heating_setpoint"].entity_id).attributes["min"] == 26.5
+    assert hass.states.get(after["hvac_heating_setpoint"].entity_id).attributes["max"] == 43.5
+    assert hass.states.get(after["hvac_cooling_setpoint"].entity_id).attributes["min"] == 13.5
+    assert hass.states.get(after["hvac_cooling_setpoint"].entity_id).attributes["max"] == 28.5
+    assert hass.states.get(after["hvac_living_room_climate"].entity_id).attributes["min_temp"] == 12.5
+    assert hass.states.get(after["hvac_living_room_climate"].entity_id).attributes["max_temp"] == 30.5
     await hass.async_stop()
     print("HA registry, options reload, names, guardrails and user overrides passed")
 

@@ -1,9 +1,27 @@
 {
+  "config": {
+    "step": {
+      "user": {
+        "title": "Connect to HVAC Modbus",
+        "description": "Enter the Modbus TCP connection parameters and polling interval.",
+        "data": {
+          "host": "Host",
+          "port": "Port",
+          "slave_id": "Slave ID",
+          "scan_interval": "Polling interval (seconds)"
+        }
+      }
+    },
+    "error": {
+      "cannot_connect": "Failed to connect to the Modbus device",
+      "unknown": "Unexpected error"
+    }
+  },
   "options": {
     "step": {
       "init": {
         "title": "Polling, room names, and temperature guardrails",
-        "description": "Groups use the temperature register address. Names do not change control addresses. Custom entity names take precedence. Temperature guardrails enforce min < max within hard safety bounds.",
+        "description": "Groups use the temperature register address. Names do not change control addresses. Custom entity names take precedence. Temperature guardrails must align to 0.5°C steps and enforce min < max within hard safety bounds.",
         "data": {
           "scan_interval": "Polling interval (seconds)",
           "room_name_1085": "Group 1085 display name",
@@ -23,6 +41,7 @@
       "empty_name": "Enter a nonempty room name",
       "duplicate_name": "Room names must be unique",
       "invalid_temperature": "Enter a valid finite temperature value",
+      "invalid_temperature_step": "Temperature limit must be a multiple of 0.5°C",
       "heating_temp_out_of_range": "Heating supply water limit must be within 25.0–45.0°C",
       "cooling_temp_out_of_range": "Cooling supply water limit must be within 12.0–30.0°C",
       "room_temp_out_of_range": "Room target limit must be within 10.0–32.0°C",

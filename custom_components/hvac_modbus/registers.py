@@ -190,7 +190,12 @@ def scale_value(value: int, address: int) -> float:
 
 
 def unscale_value(value: float, address: int) -> int:
-    """将值反缩放后用于写入寄存器"""
+    """将值反缩放为有符号整数原值，用于写入寄存器。
+
+    使用 Python round()（对浮点除法/乘法结果按半偶舍入）而非 int() 直接截断，
+    避免如 30.1 / 0.1 == 300.99999999999994 被截断为 300 的 IEEE-754 精度漂移。
+    本函数仅负责缩放取整，不做范围裁剪；uint16 范围与温度上下限由 modbus 写入护栏校验。
+    """
     if address in REGISTERS:
         scaling = REGISTERS[address].get("scaling", 1)
         if scaling == 0.5:
