@@ -10,9 +10,23 @@ from homeassistant.const import UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN, ROOM_IDS
-from .registers import display_name
+from .const import (
+    DEFAULT_ROOM_MAX_TEMP,
+    DEFAULT_ROOM_MIN_TEMP,
+    DOMAIN,
+    ROOM_IDS,
+    TEMPERATURE_STEP,
+)
+from .registers import ROOMS, display_name
 from .coordinator import HVACDataCoordinator
+from .guardrails import (
+    TemperatureBounds,
+    get_entity_validation_error_type,
+    resolve_temperature_limits,
+    validate_temperature_value,
+)
+
+_VALIDATION_ERROR = get_entity_validation_error_type()
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -26,11 +40,23 @@ async def async_setup_entry(
     data = hass.data[DOMAIN][entry.entry_id]
     coordinator = data["coordinator"]
     modbus = data["modbus"]
-    
+    options = getattr(entry, "options", None)
+    limits = resolve_temperature_limits(options)
+    if hasattr(modbus, "set_temperature_limits"):
+        modbus.set_temperature_limits(limits)
+
     entities = []
     for room_id in ROOM_IDS:
-        entities.append(HVACRoomClimate(coordinator, modbus, room_id, display_name(entry.options, room_id)))
-    
+        entities.append(
+            HVACRoomClimate(
+                coordinator,
+                modbus,
+                room_id,
+                display_name(options or {}, room_id),
+                limits.room,
+            )
+        )
+
     async_add_entities(entities)
 
 
@@ -39,20 +65,32 @@ class HVACRoomClimate(ClimateEntity):
 
     _attr_has_entity_name = True
     _attr_native_temperature_unit = UnitOfTemperature.CELSIUS
-    _attr_target_temperature_step = 0.5
-    _attr_min_temp = 16.0
-    _attr_max_temp = 30.0
+    _attr_target_temperature_step = TEMPERATURE_STEP
+    _attr_min_temp = DEFAULT_ROOM_MIN_TEMP
+    _attr_max_temp = DEFAULT_ROOM_MAX_TEMP
     _attr_hvac_modes = [HVACMode.OFF, HVACMode.HEAT, HVACMode.COOL]
     _attr_preset_modes = [PRESET_HOME, PRESET_AWAY]
     _attr_supported_features = (
         ClimateEntityFeature.TARGET_TEMPERATURE | ClimateEntityFeature.PRESET_MODE
     )
 
-    def __init__(self, coordinator: HVACDataCoordinator, modbus, room_id: str, name: str) -> None:
+    def __init__(
+        self,
+        coordinator: HVACDataCoordinator,
+        modbus,
+        room_id: str,
+        name: str,
+        bounds: TemperatureBounds | None = None,
+    ) -> None:
         """Initialize the climate entity."""
         self.coordinator = coordinator
         self._modbus = modbus
         self._room_id = room_id
+        self._bounds = bounds or TemperatureBounds(
+            DEFAULT_ROOM_MIN_TEMP, DEFAULT_ROOM_MAX_TEMP
+        )
+        self._attr_min_temp = self._bounds.min_temp
+        self._attr_max_temp = self._bounds.max_temp
         self._attr_unique_id = f"hvac_{room_id}_climate"
         self._attr_translation_key = f"hvac_{room_id}"
         self._attr_name = f"{name} 恒温器"
@@ -107,8 +145,18 @@ class HVACRoomClimate(ClimateEntity):
         temperature = kwargs.get("temperature")
         if temperature is None:
             return
-        
-        await self._modbus.set_room_setpoint(self._room_id, temperature)
+
+        address = ROOMS[self._room_id]["setpoint"]
+        try:
+            validated = validate_temperature_value(
+                temperature,
+                self._bounds,
+                target=f"{self._attr_unique_id} (register {address})",
+                logger=_LOGGER,
+            )
+            await self._modbus.set_room_setpoint(self._room_id, validated)
+        except ValueError as err:
+            raise _VALIDATION_ERROR(str(err)) from err
         await self.coordinator.async_request_refresh()
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:

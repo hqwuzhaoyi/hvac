@@ -2,20 +2,31 @@
   "options": {
     "step": {
       "init": {
-        "title": "轮询与房间显示名",
-        "description": "按实温寄存器分组。保留预填名称即可沿用现有配置。改名不改变控制地址，实体自定义名称优先。",
+        "title": "轮询、房间显示名与温度护栏",
+        "description": "按实温寄存器分组。保留预填名称即可沿用现有配置。改名不改变控制地址，实体自定义名称优先。温度护栏会在硬安全边界内强制校验下限小于上限。",
         "data": {
           "scan_interval": "轮询间隔（秒）",
           "room_name_1085": "1085 组显示名",
           "room_name_1095": "1095 组显示名",
           "room_name_1105": "1105 组显示名",
-          "room_name_1117": "1117 组显示名"
+          "room_name_1117": "1117 组显示名",
+          "heating_setpoint_min": "制热供水下限（°C，硬边界 25.0–45.0）",
+          "heating_setpoint_max": "制热供水上限（°C，硬边界 25.0–45.0）",
+          "cooling_setpoint_min": "制冷供水下限（°C，硬边界 12.0–30.0）",
+          "cooling_setpoint_max": "制冷供水上限（°C，硬边界 12.0–30.0）",
+          "room_target_min": "房间目标下限（°C，硬边界 10.0–32.0）",
+          "room_target_max": "房间目标上限（°C，硬边界 10.0–32.0）"
         }
       }
     },
     "error": {
       "empty_name": "请输入非空房间名",
-      "duplicate_name": "房间名不能重复"
+      "duplicate_name": "房间名不能重复",
+      "invalid_temperature": "请输入有效的有限温度数值",
+      "heating_temp_out_of_range": "制热供水允许范围为 25.0–45.0°C",
+      "cooling_temp_out_of_range": "制冷供水允许范围为 12.0–30.0°C",
+      "room_temp_out_of_range": "房间目标允许范围为 10.0–32.0°C",
+      "min_not_less_than_max": "下限必须严格小于上限"
     }
   }
 }

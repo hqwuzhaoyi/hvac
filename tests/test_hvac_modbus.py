@@ -1,7 +1,10 @@
 """Exercise the integration offline with only the standard library."""
 
+import json
 import sys
 import unittest
+from enum import Enum
+from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -19,6 +22,107 @@ def stub(name, **attributes):
     return module
 
 
+class _NumberMode(str, Enum):
+    AUTO = "auto"
+    BOX = "box"
+    SLIDER = "slider"
+
+
+class _ServiceValidationError(Exception):
+    pass
+
+
+class _VolKey:
+    def __init__(self, key, default=None):
+        self.schema = key
+        self.default = default
+
+    def __hash__(self):
+        return hash((type(self), self.schema))
+
+    def __eq__(self, other):
+        return type(self) is type(other) and self.schema == other.schema
+
+
+class _VolRequired(_VolKey):
+    pass
+
+
+class _VolOptional(_VolKey):
+    pass
+
+
+class _VolRange:
+    def __init__(self, min=None, max=None):
+        self.min = min
+        self.max = max
+
+    def __call__(self, value):
+        if self.min is not None and value < self.min:
+            raise ValueError(f"{value} < {self.min}")
+        if self.max is not None and value > self.max:
+            raise ValueError(f"{value} > {self.max}")
+        return value
+
+
+class _VolSchema:
+    def __init__(self, schema):
+        self.schema = schema
+
+    def __call__(self, data):
+        out = {}
+        for marker, validator in self.schema.items():
+            key = marker.schema if isinstance(marker, _VolKey) else marker
+            if key in data:
+                val = data[key]
+            elif isinstance(marker, _VolKey) and marker.default is not None:
+                val = marker.default
+            elif isinstance(marker, _VolRequired):
+                raise ValueError(f"Missing required key {key}")
+            else:
+                continue
+            out[key] = validator(val)
+        return out
+
+
+def _vol_all(*validators):
+    def _run(value):
+        for fn in validators:
+            value = fn(value)
+        return value
+
+    return _run
+
+
+class _ConfigFlowBase:
+    def __init_subclass__(cls, domain=None, **kwargs):
+        super().__init_subclass__(**kwargs)
+        cls.domain = domain
+
+
+class _OptionsFlowBase:
+    def async_show_form(self, *, step_id, data_schema=None, errors=None):
+        return {
+            "type": "form",
+            "step_id": step_id,
+            "data_schema": data_schema,
+            "errors": dict(errors or {}),
+        }
+
+    def async_create_entry(self, *, title, data):
+        return {"type": "create_entry", "title": title, "data": dict(data)}
+
+
+class _NumberSelector:
+    def __init__(self, config):
+        self.config = config
+
+    def __call__(self, value):
+        if isinstance(value, bool):
+            raise ValueError("bool not allowed")
+        return float(value)
+
+
 # Scope replacements to imports so other tests can use their own dependencies.
 with patch.dict(sys.modules):
     for name in (
@@ -33,12 +137,53 @@ with patch.dict(sys.modules):
         setattr(module, platform.title() + "Entity", type("Entity", (), {}))
         sys.modules["homeassistant.components." + platform] = module
     sys.modules["homeassistant.components.climate"].ClimateEntity.native_temperature_unit = "°C"
+    sys.modules["homeassistant.components.number"].NumberMode = _NumberMode
+    exceptions_mod = stub("homeassistant.exceptions", ServiceValidationError=_ServiceValidationError)
+    sys.modules["homeassistant.exceptions"] = exceptions_mod
+    config_entries_mod = stub(
+        "homeassistant.config_entries",
+        ConfigEntry=object,
+        ConfigFlow=_ConfigFlowBase,
+        OptionsFlow=_OptionsFlowBase,
+    )
+    sys.modules["homeassistant.config_entries"] = config_entries_mod
+    core_mod = stub(
+        "homeassistant.core",
+        HomeAssistant=object,
+        callback=lambda fn: fn,
+    )
+    sys.modules["homeassistant.core"] = core_mod
+    data_entry_flow_mod = stub("homeassistant.data_entry_flow", FlowResult=dict)
+    sys.modules["homeassistant.data_entry_flow"] = data_entry_flow_mod
+    selector_mod = stub(
+        "homeassistant.helpers.selector",
+        NumberSelector=_NumberSelector,
+        NumberSelectorConfig=lambda **kwargs: dict(kwargs),
+        NumberSelectorMode=_NumberMode,
+    )
+    sys.modules["homeassistant.helpers.selector"] = selector_mod
     sys.modules["homeassistant.helpers.update_coordinator"] = stub(
         "update_coordinator", DataUpdateCoordinator=CoordinatorStub, UpdateFailed=Exception
     )
+    sys.modules["voluptuous"] = stub(
+        "voluptuous",
+        Schema=_VolSchema,
+        Required=_VolRequired,
+        Optional=_VolOptional,
+        All=_vol_all,
+        Range=_VolRange,
+        Coerce=lambda t: (lambda v: t(v)),
+    )
+    sys.modules["homeassistant"].config_entries = config_entries_mod
+    sys.modules["homeassistant"].core = core_mod
+    sys.modules["homeassistant"].exceptions = exceptions_mod
+    sys.modules["homeassistant"].data_entry_flow = data_entry_flow_mod
+    sys.modules["homeassistant.helpers"].selector = selector_mod
     sys.modules["pymodbus.exceptions"] = stub("exceptions", ModbusException=Exception)
+    import custom_components.hvac_modbus as hvac_init
     from custom_components.hvac_modbus import (
-        climate, coordinator, modbus, number, observations, registers, select, sensor, switch,
+        climate, config_flow, const, coordinator, guardrails,
+        modbus, number, observations, registers, select, sensor, switch,
     )
 
 
@@ -410,3 +555,361 @@ class ObservationTest(unittest.IsolatedAsyncioTestCase):
             for addr in registers.CANDIDATES:
                 self.assertFalse(await self.client.write_register(addr, 1))
         self.client._client.write_register.assert_not_called()
+
+
+class TemperatureGuardrailsTest(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.client = modbus.HVACModbusClient("offline.invalid")
+        self.client._connected = True
+        self.wire = self.client._client = MagicMock(connected=True)
+        self.wire.write_register = AsyncMock(
+            return_value=SimpleNamespace(isError=lambda: False)
+        )
+        self.client._reconnect = AsyncMock(return_value=False)
+
+        self.co = coordinator.HVACDataCoordinator.__new__(
+            coordinator.HVACDataCoordinator
+        )
+        self.co.modbus = self.client
+        self.co.async_request_refresh = AsyncMock()
+        self.co.data = self.client._parse_data({})
+
+        await self._setup_entities(options={})
+
+    async def _setup_entities(self, options):
+        entry = SimpleNamespace(
+            entry_id="test",
+            data={"scan_interval": 30},
+            options=dict(options),
+            pref_disable_new_entities=False,
+        )
+        hass = SimpleNamespace(
+            data={"hvac_modbus": {"test": {"modbus": self.client, "coordinator": self.co}}}
+        )
+        entities = []
+        for platform in (climate, number, sensor):
+            await platform.async_setup_entry(hass, entry, entities.extend)
+        self.entities = {e._attr_unique_id: e for e in entities}
+
+    def test_defaults_and_ui_mode(self):
+        heating = self.entities["hvac_heating_setpoint"]
+        self.assertEqual(heating._attr_native_min_value, 30.0)
+        self.assertEqual(heating._attr_native_max_value, 40.0)
+        self.assertEqual(heating._attr_native_step, 0.5)
+        self.assertEqual(heating._attr_mode, "box")
+        self.assertEqual(heating._attr_mode, _NumberMode.BOX)
+
+        cooling = self.entities["hvac_cooling_setpoint"]
+        self.assertEqual(cooling._attr_native_min_value, 15.0)
+        self.assertEqual(cooling._attr_native_max_value, 25.0)
+        self.assertEqual(cooling._attr_native_step, 0.5)
+        self.assertEqual(cooling._attr_mode, "box")
+        self.assertEqual(cooling._attr_mode, _NumberMode.BOX)
+
+        for room_id in registers.ROOMS:
+            room_climate = self.entities[f"hvac_{room_id}_climate"]
+            self.assertEqual(room_climate._attr_min_temp, 16.0)
+            self.assertEqual(room_climate._attr_max_temp, 28.0)
+            self.assertEqual(room_climate._attr_target_temperature_step, 0.5)
+
+        fan = self.entities["hvac_fan_speed"]
+        self.assertEqual(fan._attr_native_min_value, 0.0)
+        self.assertEqual(fan._attr_native_max_value, 100.0)
+        self.assertEqual(fan._attr_native_step, 5.0)
+        self.assertIsNone(getattr(fan, "_attr_mode", None))
+
+    def test_validation_error_fallback_without_ha_exceptions(self):
+        with patch.dict(sys.modules):
+            sys.modules.pop("homeassistant.exceptions", None)
+            sys.modules.pop("homeassistant", None)
+            self.assertIs(guardrails.get_entity_validation_error_type(), ValueError)
+        with patch.dict(sys.modules, {"homeassistant.exceptions": MagicMock()}):
+            self.assertIs(guardrails.get_entity_validation_error_type(), ValueError)
+        ha_exc = stub("homeassistant.exceptions", ServiceValidationError=_ServiceValidationError)
+        with patch.dict(sys.modules, {"homeassistant.exceptions": ha_exc}):
+            self.assertIs(
+                guardrails.get_entity_validation_error_type(), _ServiceValidationError
+            )
+
+    async def test_hard_interception_blocks_all_invalid_writes(self):
+        invalid_temps_heating = [29.9, 29.5, 40.1, 41.0, float("nan"), float("inf"), float("-inf"), True, False, None]
+        for value in invalid_temps_heating:
+            with self.subTest(target="heating_entity", value=value):
+                with self.assertLogs(number.__name__, "WARNING"), self.assertRaises(_ServiceValidationError):
+                    await self.entities["hvac_heating_setpoint"].async_set_native_value(value)
+                self.wire.write_register.assert_not_called()
+                self.co.async_request_refresh.assert_not_awaited()
+            with self.subTest(target="heating_client", value=value):
+                with self.assertLogs(modbus.__name__, "WARNING"), self.assertRaises(ValueError):
+                    await self.client.set_heating_setpoint(value)
+                self.wire.write_register.assert_not_called()
+
+        for raw in (299, 401, 65500, -1, 70000, True):
+            with self.subTest(target="heating_raw", raw=raw):
+                with self.assertLogs(modbus.__name__, "WARNING"), self.assertRaises(ValueError):
+                    await self.client.write_register(1062, raw)
+                self.wire.write_register.assert_not_called()
+
+        invalid_temps_cooling = [14.9, 13.0, 25.1, 26.0, float("nan"), float("inf"), float("-inf"), True, False]
+        for value in invalid_temps_cooling:
+            with self.subTest(target="cooling_entity", value=value):
+                with self.assertLogs(number.__name__, "WARNING"), self.assertRaises(_ServiceValidationError):
+                    await self.entities["hvac_cooling_setpoint"].async_set_native_value(value)
+                self.wire.write_register.assert_not_called()
+                self.co.async_request_refresh.assert_not_awaited()
+            with self.subTest(target="cooling_client", value=value):
+                with self.assertLogs(modbus.__name__, "WARNING"), self.assertRaises(ValueError):
+                    await self.client.set_cooling_setpoint(value)
+                self.wire.write_register.assert_not_called()
+
+        for raw in (149, 251, 65500, -1, 70000, False):
+            with self.subTest(target="cooling_raw", raw=raw):
+                with self.assertLogs(modbus.__name__, "WARNING"), self.assertRaises(ValueError):
+                    await self.client.write_register(1066, raw)
+                self.wire.write_register.assert_not_called()
+
+        for room_id, room_cfg in registers.ROOMS.items():
+            addr = room_cfg["setpoint"]
+            room_entity = self.entities[f"hvac_{room_id}_climate"]
+            for value in (15.5, 10.0, 28.5, 30.0, float("nan"), float("inf"), float("-inf"), True):
+                with self.subTest(target="room_entity", room_id=room_id, value=value):
+                    with self.assertLogs(climate.__name__, "WARNING"), self.assertRaises(_ServiceValidationError):
+                        await room_entity.async_set_temperature(temperature=value)
+                    self.wire.write_register.assert_not_called()
+                    self.co.async_request_refresh.assert_not_awaited()
+                with self.subTest(target="room_client", room_id=room_id, value=value):
+                    with self.assertLogs(modbus.__name__, "WARNING"), self.assertRaises(ValueError):
+                        await self.client.set_room_setpoint(room_id, value)
+                    self.wire.write_register.assert_not_called()
+            for raw in (31, 57, 65500, -5):
+                with self.subTest(target="room_raw", addr=addr, raw=raw):
+                    with self.assertLogs(modbus.__name__, "WARNING"), self.assertRaises(ValueError):
+                        await self.client.write_register(addr, raw)
+                    self.wire.write_register.assert_not_called()
+
+        # Unknown 1063 and read-only 1048 stay rejected with 0 FC06 calls.
+        for addr in (1048, 1063):
+            with self.assertLogs(modbus.__name__, "ERROR"):
+                self.assertFalse(await self.client.write_register(addr, 200))
+        self.wire.write_register.assert_not_called()
+        self.client._reconnect.assert_not_awaited()
+
+    async def test_exact_boundary_writes_and_precision(self):
+        def check(address, expected_raw):
+            self.wire.write_register.assert_awaited_once_with(
+                address=address, value=expected_raw, device_id=1
+            )
+            self.wire.write_register.reset_mock()
+
+        for temp, expected_raw in ((30.0, 300), (30.1, 301), (40.0, 400)):
+            await self.entities["hvac_heating_setpoint"].async_set_native_value(temp)
+            check(1062, expected_raw)
+
+        for temp, expected_raw in ((15.0, 150), (15.1, 151), (25.0, 250)):
+            await self.entities["hvac_cooling_setpoint"].async_set_native_value(temp)
+            check(1066, expected_raw)
+
+        for room_id, room_cfg in registers.ROOMS.items():
+            addr = room_cfg["setpoint"]
+            entity = self.entities[f"hvac_{room_id}_climate"]
+            for temp, expected_raw in ((16.0, 32), (28.0, 56)):
+                await entity.async_set_temperature(temperature=temp)
+                check(addr, expected_raw)
+
+        # Non-temperature fan speed remains untouched.
+        await self.entities["hvac_fan_speed"].async_set_native_value(0)
+        check(1047, 0)
+        await self.entities["hvac_fan_speed"].async_set_native_value(100)
+        check(1047, 100)
+        with self.assertLogs(modbus.__name__, "ERROR"):
+            self.assertFalse(await self.client.set_fan_speed(101))
+        self.wire.write_register.assert_not_called()
+
+    def test_out_of_range_device_readbacks_preserved(self):
+        self.co.data = self.client._parse_data({
+            1033: 1, 1034: 1, 1041: 2,
+            1062: 420, 1066: 130,
+            1085: 215, 1094: 60,
+            1095: 210, 1104: 24,
+            1105: 205, 1113: 32,
+            1117: 220, 1115: 56,
+        })
+        heating = self.entities["hvac_heating_setpoint"]
+        cooling = self.entities["hvac_cooling_setpoint"]
+        living = self.entities["hvac_living_room_climate"]
+        master = self.entities["hvac_master_bedroom_climate"]
+
+        self.assertEqual(heating.native_value, 42.0)
+        self.assertTrue(heating.available)
+        self.assertEqual(cooling.native_value, 13.0)
+        self.assertTrue(cooling.available)
+        self.assertEqual(living.native_target_temperature, 30.0)
+        self.assertTrue(living.available)
+        self.assertEqual(master.native_target_temperature, 12.0)
+        self.assertTrue(master.available)
+        self.assertEqual(self.entities["hvac_diag_1094"].native_value, 30.0)
+        self.assertEqual(self.entities["hvac_diag_1104"].native_value, 12.0)
+
+    async def test_options_flow_and_custom_limits(self):
+        legacy_entry = SimpleNamespace(
+            entry_id="legacy_id",
+            data={"scan_interval": 45},
+            options={"legacy": True, "room_name_1085": "客厅东"},
+        )
+        flow = config_flow.OptionsFlowHandler(legacy_entry)
+        init_form = await flow.async_step_init()
+        self.assertEqual(init_form["type"], "form")
+        defaults = init_form["data_schema"]({})
+        self.assertEqual(defaults[const.CONF_SCAN_INTERVAL], 45)
+        self.assertEqual(defaults["room_name_1085"], "客厅东")
+        self.assertEqual(defaults[const.CONF_HEATING_MIN_TEMP], 30.0)
+        self.assertEqual(defaults[const.CONF_HEATING_MAX_TEMP], 40.0)
+        self.assertEqual(defaults[const.CONF_COOLING_MIN_TEMP], 15.0)
+        self.assertEqual(defaults[const.CONF_COOLING_MAX_TEMP], 25.0)
+        self.assertEqual(defaults[const.CONF_ROOM_MIN_TEMP], 16.0)
+        self.assertEqual(defaults[const.CONF_ROOM_MAX_TEMP], 28.0)
+
+        # Reject hard-boundary violations.
+        bad_cases = [
+            ({const.CONF_HEATING_MIN_TEMP: 24.5}, const.CONF_HEATING_MIN_TEMP, "heating_temp_out_of_range"),
+            ({const.CONF_HEATING_MAX_TEMP: 46.0}, const.CONF_HEATING_MAX_TEMP, "heating_temp_out_of_range"),
+            ({const.CONF_COOLING_MIN_TEMP: 10.0}, const.CONF_COOLING_MIN_TEMP, "cooling_temp_out_of_range"),
+            ({const.CONF_COOLING_MAX_TEMP: 30.5}, const.CONF_COOLING_MAX_TEMP, "cooling_temp_out_of_range"),
+            ({const.CONF_ROOM_MIN_TEMP: 9.5}, const.CONF_ROOM_MIN_TEMP, "room_temp_out_of_range"),
+            ({const.CONF_ROOM_MAX_TEMP: 35.0}, const.CONF_ROOM_MAX_TEMP, "room_temp_out_of_range"),
+            ({const.CONF_HEATING_MIN_TEMP: 38.0, const.CONF_HEATING_MAX_TEMP: 38.0}, const.CONF_HEATING_MAX_TEMP, "min_not_less_than_max"),
+            ({const.CONF_COOLING_MIN_TEMP: 22.0, const.CONF_COOLING_MAX_TEMP: 20.0}, const.CONF_COOLING_MAX_TEMP, "min_not_less_than_max"),
+            ({const.CONF_ROOM_MIN_TEMP: 24.0, const.CONF_ROOM_MAX_TEMP: 24.0}, const.CONF_ROOM_MAX_TEMP, "min_not_less_than_max"),
+            ({const.CONF_HEATING_MIN_TEMP: float("nan")}, const.CONF_HEATING_MIN_TEMP, "invalid_temperature"),
+            ({const.CONF_COOLING_MAX_TEMP: float("inf")}, const.CONF_COOLING_MAX_TEMP, "invalid_temperature"),
+            ({const.CONF_ROOM_MIN_TEMP: True}, const.CONF_ROOM_MIN_TEMP, "invalid_temperature"),
+            ({const.CONF_ROOM_MAX_TEMP: "not-a-number"}, const.CONF_ROOM_MAX_TEMP, "invalid_temperature"),
+        ]
+        for overrides, err_key, err_code in bad_cases:
+            with self.subTest(overrides=overrides):
+                payload = {**defaults, **overrides}
+                res = await flow.async_step_init(payload)
+                self.assertEqual(res["type"], "form")
+                self.assertEqual(res["errors"].get(err_key), err_code)
+
+        # Combined room name error and temperature error are both reported together.
+        combined = await flow.async_step_init({
+            **defaults,
+            "room_name_1085": "  ",
+            const.CONF_HEATING_MAX_TEMP: 46.0,
+        })
+        self.assertEqual(combined["type"], "form")
+        self.assertEqual(combined["errors"]["room_name_1085"], "empty_name")
+        self.assertEqual(combined["errors"][const.CONF_HEATING_MAX_TEMP], "heating_temp_out_of_range")
+
+        # Accept valid custom limits within hard boundaries (including numeric strings).
+        custom = {
+            **defaults,
+            const.CONF_HEATING_MIN_TEMP: "26.0",
+            const.CONF_HEATING_MAX_TEMP: 44.0,
+            const.CONF_COOLING_MIN_TEMP: 13.0,
+            const.CONF_COOLING_MAX_TEMP: 29.0,
+            const.CONF_ROOM_MIN_TEMP: 12.0,
+            const.CONF_ROOM_MAX_TEMP: 31.0,
+        }
+        saved = await flow.async_step_init(custom)
+        self.assertEqual(saved["type"], "create_entry")
+        self.assertTrue(saved["data"]["legacy"])
+        self.assertEqual(saved["data"]["room_name_1085"], "客厅东")
+        self.assertEqual(saved["data"][const.CONF_HEATING_MIN_TEMP], 26.0)
+        self.assertEqual(saved["data"][const.CONF_HEATING_MAX_TEMP], 44.0)
+
+        # Verify async_setup_entry wires custom options into HVACModbusClient.
+        setup_hass = SimpleNamespace(
+            data={const.DOMAIN: {}},
+            config_entries=SimpleNamespace(async_forward_entry_setups=AsyncMock()),
+        )
+        setup_entry = SimpleNamespace(
+            entry_id="entry_custom",
+            data={const.CONF_HOST: "offline.invalid", const.CONF_PORT: 502, const.CONF_SLAVE_ID: 1},
+            options=saved["data"],
+            async_on_unload=MagicMock(),
+            add_update_listener=MagicMock(return_value=MagicMock()),
+        )
+        with patch.object(hvac_init.HVACModbusClient, "connect", AsyncMock(return_value=True)), \
+             patch.object(hvac_init, "HVACDataCoordinator", MagicMock(return_value=SimpleNamespace(async_config_entry_first_refresh=AsyncMock()))):
+            self.assertTrue(await hvac_init.async_setup_entry(setup_hass, setup_entry))
+        wired_client = setup_hass.data[const.DOMAIN]["entry_custom"]["modbus"]
+        self.assertEqual(wired_client.temperature_limits.heating, guardrails.TemperatureBounds(26.0, 44.0))
+        self.assertEqual(wired_client.temperature_limits.cooling, guardrails.TemperatureBounds(13.0, 29.0))
+        self.assertEqual(wired_client.temperature_limits.room, guardrails.TemperatureBounds(12.0, 31.0))
+
+        # Reload entities and confirm entity + write layers use custom bounds.
+        await self._setup_entities(options=saved["data"])
+        self.assertEqual(self.entities["hvac_heating_setpoint"]._attr_native_min_value, 26.0)
+        self.assertEqual(self.entities["hvac_heating_setpoint"]._attr_native_max_value, 44.0)
+        self.assertEqual(self.entities["hvac_cooling_setpoint"]._attr_native_min_value, 13.0)
+        self.assertEqual(self.entities["hvac_cooling_setpoint"]._attr_native_max_value, 29.0)
+        for room_id in registers.ROOMS:
+            self.assertEqual(self.entities[f"hvac_{room_id}_climate"]._attr_min_temp, 12.0)
+            self.assertEqual(self.entities[f"hvac_{room_id}_climate"]._attr_max_temp, 31.0)
+
+        await self.entities["hvac_heating_setpoint"].async_set_native_value(44.0)
+        self.wire.write_register.assert_awaited_once_with(address=1062, value=440, device_id=1)
+        self.wire.write_register.reset_mock()
+
+        await self.entities["hvac_cooling_setpoint"].async_set_native_value(13.0)
+        self.wire.write_register.assert_awaited_once_with(address=1066, value=130, device_id=1)
+        self.wire.write_register.reset_mock()
+
+        for room_id, room_cfg in registers.ROOMS.items():
+            await self.entities[f"hvac_{room_id}_climate"].async_set_temperature(temperature=31.0)
+            self.wire.write_register.assert_awaited_once_with(
+                address=room_cfg["setpoint"], value=62, device_id=1
+            )
+            self.wire.write_register.reset_mock()
+
+        for fn, arg in (
+            (self.entities["hvac_heating_setpoint"].async_set_native_value, 44.5),
+            (self.entities["hvac_cooling_setpoint"].async_set_native_value, 12.5),
+        ):
+            with self.assertLogs(number.__name__, "WARNING"), self.assertRaises(_ServiceValidationError):
+                await fn(arg)
+        for room_id in registers.ROOMS:
+            with self.assertLogs(climate.__name__, "WARNING"), self.assertRaises(_ServiceValidationError):
+                await self.entities[f"hvac_{room_id}_climate"].async_set_temperature(temperature=31.5)
+        self.wire.write_register.assert_not_called()
+
+        # Corrupted stored options safely fall back to defaults with warning.
+        with self.assertLogs(guardrails.__name__, "WARNING"):
+            fallback = guardrails.resolve_temperature_limits({
+                const.CONF_HEATING_MIN_TEMP: 50.0,
+                const.CONF_COOLING_MIN_TEMP: 25.0,
+                const.CONF_COOLING_MAX_TEMP: 20.0,
+                const.CONF_ROOM_MAX_TEMP: "bad",
+            })
+        self.assertEqual(fallback, guardrails.TemperatureLimits())
+
+    def test_manifest_and_translations_v221(self):
+        pkg_dir = Path(__file__).resolve().parents[1] / "custom_components" / "hvac_modbus"
+        manifest = json.loads((pkg_dir / "manifest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["version"], "2.2.1")
+
+        strings = json.loads((pkg_dir / "strings.json").read_text(encoding="utf-8"))
+        en = json.loads((pkg_dir / "translations" / "en.json").read_text(encoding="utf-8"))
+        zh = json.loads((pkg_dir / "translations" / "zh-Hans.json").read_text(encoding="utf-8"))
+        self.assertEqual(strings, en)
+
+        expected_data_keys = {
+            "scan_interval",
+            "room_name_1085", "room_name_1095", "room_name_1105", "room_name_1117",
+            const.CONF_HEATING_MIN_TEMP, const.CONF_HEATING_MAX_TEMP,
+            const.CONF_COOLING_MIN_TEMP, const.CONF_COOLING_MAX_TEMP,
+            const.CONF_ROOM_MIN_TEMP, const.CONF_ROOM_MAX_TEMP,
+        }
+        expected_error_keys = {
+            "empty_name", "duplicate_name",
+            "invalid_temperature",
+            "heating_temp_out_of_range",
+            "cooling_temp_out_of_range",
+            "room_temp_out_of_range",
+            "min_not_less_than_max",
+        }
+        for payload in (strings, en, zh):
+            self.assertEqual(set(payload["options"]["step"]["init"]["data"]), expected_data_keys)
+            self.assertEqual(set(payload["options"]["error"]), expected_error_keys)

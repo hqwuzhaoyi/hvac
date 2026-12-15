@@ -9,6 +9,11 @@ from homeassistant import config_entries
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.data_entry_flow import FlowResult
 
+from .guardrails import (
+    TEMPERATURE_OPTION_GROUPS,
+    resolve_temperature_limits,
+    validate_temperature_options,
+)
 from .registers import ROOMS, display_name, room_option
 from .modbus import HVACModbusClient, HVACModbusError
 from .const import (
@@ -21,7 +26,30 @@ from .const import (
     DEFAULT_SLAVE_ID,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
+    TEMPERATURE_STEP,
 )
+
+try:
+    from homeassistant.helpers.selector import (
+        NumberSelector,
+        NumberSelectorConfig,
+        NumberSelectorMode,
+    )
+except ImportError:
+    _TEMP_SELECTOR = None
+else:
+    if isinstance(NumberSelector, type) and isinstance(
+        getattr(NumberSelectorMode, "BOX", None), str
+    ):
+        _TEMP_SELECTOR = NumberSelector(
+            NumberSelectorConfig(
+                step=TEMPERATURE_STEP,
+                unit_of_measurement="°C",
+                mode=NumberSelectorMode.BOX,
+            )
+        )
+    else:
+        _TEMP_SELECTOR = None
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -124,16 +152,33 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
                     errors[key] = "duplicate_name"
                 seen.add(name.casefold())
                 values[key] = name
+            temp_values, temp_errors = validate_temperature_options(values)
+            errors.update(temp_errors)
+            values.update(temp_values)
             if not errors:
                 return self.async_create_entry(title="", data=values)
 
         interval = self._config_entry.data.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL)
+        limits = resolve_temperature_limits(options)
+        temp_validator = _TEMP_SELECTOR if _TEMP_SELECTOR is not None else vol.Coerce(float)
         fields = {
             vol.Optional(CONF_SCAN_INTERVAL, default=values.get(CONF_SCAN_INTERVAL, interval)):
                 vol.All(int, vol.Range(min=1)),
         }
         for room_id in ROOMS:
             fields[vol.Required(room_option(room_id), default=display_name(values, room_id))] = str
+        for spec in TEMPERATURE_OPTION_GROUPS:
+            group_bounds = getattr(limits, spec.attr)
+            for key, bound_default in (
+                (spec.min_key, group_bounds.min_temp),
+                (spec.max_key, group_bounds.max_temp),
+            ):
+                default_val = (
+                    values[key]
+                    if user_input is not None and key in values
+                    else bound_default
+                )
+                fields[vol.Required(key, default=default_val)] = temp_validator
         return self.async_show_form(
             step_id="init", data_schema=vol.Schema(fields), errors=errors,
         )

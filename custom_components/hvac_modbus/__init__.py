@@ -11,6 +11,7 @@ from homeassistant.helpers.typing import ConfigType
 from .modbus import HVACModbusClient
 from .const import CONF_HOST, CONF_PORT, CONF_SLAVE_ID, CONF_SCAN_INTERVAL, DOMAIN, DEFAULT_PORT, DEFAULT_SLAVE_ID
 from .coordinator import HVACDataCoordinator
+from .guardrails import resolve_temperature_limits
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -67,8 +68,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         CONF_SCAN_INTERVAL, entry.data.get(CONF_SCAN_INTERVAL, 30)
     )
     
+    temperature_limits = resolve_temperature_limits(entry.options)
+
     # Create Modbus client
-    modbus = HVACModbusClient(host=host, port=port, slave_id=slave_id)
+    modbus = HVACModbusClient(
+        host=host,
+        port=port,
+        slave_id=slave_id,
+        temperature_limits=temperature_limits,
+    )
     
     # Connect to Modbus device
     connected = await modbus.connect()

@@ -1,7 +1,7 @@
 {
   "domain": "hvac_modbus",
   "name": "HVAC Modbus",
-  "version": "2.2.0",
+  "version": "2.2.1",
   "documentation": "https://github.com/hqwuzhaoyi/hvac",
   "issue_tracker": "https://github.com/hqwuzhaoyi/hvac/issues",
   "dependencies": [],

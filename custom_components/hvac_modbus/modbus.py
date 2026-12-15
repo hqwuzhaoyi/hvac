@@ -8,6 +8,11 @@ from typing import Any
 from pymodbus.client import AsyncModbusTcpClient
 from pymodbus.exceptions import ModbusException
 
+from .guardrails import (
+    TemperatureLimits,
+    validate_temperature_register_write,
+    validate_temperature_value,
+)
 from .registers import (
     REGISTERS, REGISTER_RANGES, OPTIONAL_RANGES, ROOMS,
     scale_value, unscale_value,
@@ -35,16 +40,27 @@ class HVACModbusClient:
         port: int = 502,
         slave_id: int = 1,
         timeout: float = 5.0,
+        temperature_limits: TemperatureLimits | None = None,
     ):
         """Initialize the Modbus client."""
         self._host = host
         self._port = port
         self._slave_id = slave_id
         self._timeout = timeout
+        self._temperature_limits = temperature_limits or TemperatureLimits()
         self._client: AsyncModbusTcpClient | None = None
         self._retry_after = {}
         self._lock = asyncio.Lock()
         self._connected = False
+
+    @property
+    def temperature_limits(self) -> TemperatureLimits:
+        """Return active temperature guardrail limits."""
+        return self._temperature_limits
+
+    def set_temperature_limits(self, limits: TemperatureLimits) -> None:
+        """Update active temperature guardrail limits."""
+        self._temperature_limits = limits
 
     @property
     def host(self) -> str:
@@ -128,6 +144,9 @@ class HVACModbusClient:
         if REGISTERS.get(address, {}).get("rw") != "RW":
             _LOGGER.error("Refusing write to read-only or unknown register %s", address)
             return False
+        validate_temperature_register_write(
+            address, value, self._temperature_limits, logger=_LOGGER
+        )
         if not self.is_connected:
             if not await self._reconnect():
                 return False
@@ -281,9 +300,15 @@ class HVACModbusClient:
         if room_id not in ROOMS:
             _LOGGER.error("Invalid room_id: %s", room_id)
             return False
-        
+
         address = ROOMS[room_id]["setpoint"]
-        raw_value = unscale_value(temperature, address)
+        validated = validate_temperature_value(
+            temperature,
+            self._temperature_limits.room,
+            target=f"room_setpoint:{room_id} (register {address})",
+            logger=_LOGGER,
+        )
+        raw_value = unscale_value(validated, address)
         return await self.write_register(address, raw_value)
 
     async def set_system_power(self, power: bool) -> bool:
@@ -318,12 +343,24 @@ class HVACModbusClient:
 
     async def set_heating_setpoint(self, temperature: float) -> bool:
         """Set heating supply water setpoint."""
-        raw_value = unscale_value(temperature, 1062)
+        validated = validate_temperature_value(
+            temperature,
+            self._temperature_limits.heating,
+            target="heating_setpoint (register 1062)",
+            logger=_LOGGER,
+        )
+        raw_value = unscale_value(validated, 1062)
         return await self.write_register(1062, raw_value)
 
     async def set_cooling_setpoint(self, temperature: float) -> bool:
         """Set cooling supply water setpoint."""
-        raw_value = unscale_value(temperature, 1066)
+        validated = validate_temperature_value(
+            temperature,
+            self._temperature_limits.cooling,
+            target="cooling_setpoint (register 1066)",
+            logger=_LOGGER,
+        )
+        raw_value = unscale_value(validated, 1066)
         return await self.write_register(1066, raw_value)
 
     async def set_room_radiant(self, room_id: str, on: bool) -> bool:

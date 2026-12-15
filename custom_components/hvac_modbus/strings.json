@@ -1,0 +1,32 @@
+{
+  "options": {
+    "step": {
+      "init": {
+        "title": "Polling, room names, and temperature guardrails",
+        "description": "Groups use the temperature register address. Names do not change control addresses. Custom entity names take precedence. Temperature guardrails enforce min < max within hard safety bounds.",
+        "data": {
+          "scan_interval": "Polling interval (seconds)",
+          "room_name_1085": "Group 1085 display name",
+          "room_name_1095": "Group 1095 display name",
+          "room_name_1105": "Group 1105 display name",
+          "room_name_1117": "Group 1117 display name",
+          "heating_setpoint_min": "Heating supply water min (°C, hard range 25.0–45.0)",
+          "heating_setpoint_max": "Heating supply water max (°C, hard range 25.0–45.0)",
+          "cooling_setpoint_min": "Cooling supply water min (°C, hard range 12.0–30.0)",
+          "cooling_setpoint_max": "Cooling supply water max (°C, hard range 12.0–30.0)",
+          "room_target_min": "Room target temperature min (°C, hard range 10.0–32.0)",
+          "room_target_max": "Room target temperature max (°C, hard range 10.0–32.0)"
+        }
+      }
+    },
+    "error": {
+      "empty_name": "Enter a nonempty room name",
+      "duplicate_name": "Room names must be unique",
+      "invalid_temperature": "Enter a valid finite temperature value",
+      "heating_temp_out_of_range": "Heating supply water limit must be within 25.0–45.0°C",
+      "cooling_temp_out_of_range": "Cooling supply water limit must be within 12.0–30.0°C",
+      "room_temp_out_of_range": "Room target limit must be within 10.0–32.0°C",
+      "min_not_less_than_max": "Minimum temperature must be strictly less than maximum"
+    }
+  }
+}

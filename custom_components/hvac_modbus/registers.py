@@ -195,9 +195,9 @@ def unscale_value(value: float, address: int) -> int:
         scaling = REGISTERS[address].get("scaling", 1)
         if scaling == 0.5:
             # 温度设定：20°C -> 40
-            return int(value * 2)
-        return int(value / scaling)
-    return int(value)
+            return int(round(value * 2))
+        return int(round(value / scaling))
+    return int(round(value))
 
 
 def get_registers_by_group(group: str) -> dict:
