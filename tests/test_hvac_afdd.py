@@ -1021,6 +1021,172 @@ class H6CutoverAndGuardrailsTest(unittest.TestCase):
             self.assertEqual(fpt_clip["H6-05"]["status"], FPTStatus.UNTESTED.value)
             self.assertEqual(fpt_clip["H6-05"]["missed_away_setbacks"], [])
 
+    def test_h6_04_premature_heating_before_qualification_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "early.sqlite"
+            t0 = float(math.ceil((H6_CUTOVER_TS + 3600.0) / 10.0) * 10)
+            unlock_t = t0 + 300.0
+            rows = _baseline_hvac_rows(t0, duration_min=30) + [
+                ("switch.zai_jia_mo_shi", t0, "off", None),
+                ("input_boolean.applejia_ting_you_ren", t0, "off", None),
+                ("input_boolean.quan_wu_you_ren", t0, "off", None),
+                ("binary_sensor.xiaomi_cn_820720333_p1_occupancy_status_p_2_1", t0, "off", None),
+                ("binary_sensor.linp_cn_1009370131_hb01_occupancy_status_p_2_1", t0, "off", None),
+                (
+                    "event.loock_cn_1034598629_t1_lock_opened_e_2_1",
+                    t0 + 60.0,
+                    datetime.datetime.fromtimestamp(t0 + 60.0, CST).isoformat(),
+                    {"event_type": "开锁", "操作方式": 1},
+                ),
+                (
+                    "event.loock_cn_1034598629_t1_lock_opened_e_2_1",
+                    unlock_t,
+                    datetime.datetime.fromtimestamp(unlock_t, CST).isoformat(),
+                    {"event_type": "开锁", "操作方式": 1},
+                ),
+                ("input_boolean.quan_wu_you_ren", unlock_t + 10.0, "on", None),
+                ("binary_sensor.xiaomi_cn_820720333_p1_occupancy_status_p_2_1", unlock_t + 15.0, "on", None),
+                ("binary_sensor.linp_cn_1009370131_hb01_occupancy_status_p_2_1", unlock_t + 45.0, "on", None),
+                ("switch.zai_jia_mo_shi", unlock_t + 140.0, "on", None),
+                ("number.zhi_re_gong_shui_she_ding_dian", unlock_t + 140.0, "36.0", None),
+                ("number.xin_feng_feng_su", unlock_t + 140.0, "75", None),
+            ]
+            for _, _, _, _, _, cli_eid, _, home_c, away_c in _LITERAL_ZONES:
+                rows.append((cli_eid, t0, "heat", {"temperature": away_c}))
+                rows.append((cli_eid, unlock_t + 140.0, "heat", {"temperature": home_c}))
+            # Script executes at unlock+60s (70s before qualification at unlock+130s)
+            events = [
+                ("automation_triggered", unlock_t + 0.1, {"entity_id": "automation.quan_wu_men_suo_dao_jia_cun_zai_dou_di"}),
+                ("script_started", unlock_t + 60.0, {"entity_id": "script.hvac_apply_home_heating"}),
+            ]
+            _create_mini_recorder_db(db, rows, events)
+            fpt = self._fpt_by_id(analyze_from_sqlite(db))
+            self.assertEqual(fpt["H6-04"]["status"], FPTStatus.FAIL.value)
+            self.assertTrue(fpt["H6-04"]["details"][0]["premature_fallback_execution"])
+            self.assertTrue(fpt["H6-04"]["details"][0]["false_fallback_execution"])
+
+    def test_h6_04_single_room_history_with_heating_call_stays_untested(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "one_room_with_call.sqlite"
+            t0 = float(math.ceil((H6_CUTOVER_TS + 3600.0) / 10.0) * 10)
+            unlock_t = t0 + 300.0
+            rows = _baseline_hvac_rows(t0, duration_min=30) + [
+                ("switch.zai_jia_mo_shi", t0, "off", None),
+                ("input_boolean.applejia_ting_you_ren", t0, "off", None),
+                ("input_boolean.quan_wu_you_ren", t0, "off", None),
+                ("binary_sensor.xiaomi_cn_820720333_p1_occupancy_status_p_2_1", t0, "off", None),
+                (
+                    "event.loock_cn_1034598629_t1_lock_opened_e_2_1",
+                    t0 + 60.0,
+                    datetime.datetime.fromtimestamp(t0 + 60.0, CST).isoformat(),
+                    {"event_type": "开锁", "操作方式": 1},
+                ),
+                (
+                    "event.loock_cn_1034598629_t1_lock_opened_e_2_1",
+                    unlock_t,
+                    datetime.datetime.fromtimestamp(unlock_t, CST).isoformat(),
+                    {"event_type": "开锁", "操作方式": 1},
+                ),
+                ("input_boolean.quan_wu_you_ren", unlock_t + 10.0, "on", None),
+                ("binary_sensor.xiaomi_cn_820720333_p1_occupancy_status_p_2_1", unlock_t + 15.0, "on", None),
+                ("switch.zai_jia_mo_shi", unlock_t + 140.0, "on", None),
+                ("number.zhi_re_gong_shui_she_ding_dian", unlock_t + 140.0, "36.0", None),
+                ("number.xin_feng_feng_su", unlock_t + 140.0, "75", None),
+            ]
+            for _, _, _, _, _, cli_eid, _, home_c, away_c in _LITERAL_ZONES:
+                rows.append((cli_eid, t0, "heat", {"temperature": away_c}))
+                rows.append((cli_eid, unlock_t + 140.0, "heat", {"temperature": home_c}))
+            events = [
+                ("automation_triggered", unlock_t + 0.1, {"entity_id": "automation.quan_wu_men_suo_dao_jia_cun_zai_dou_di"}),
+                ("script_started", unlock_t + 135.1, {"entity_id": "script.hvac_apply_home_heating"}),
+            ]
+            _create_mini_recorder_db(db, rows, events)
+            fpt = self._fpt_by_id(analyze_from_sqlite(db))
+            self.assertEqual(fpt["H6-04"]["status"], FPTStatus.UNTESTED.value)
+            ins = fpt["H6-04"]["insufficient_evidence_unlocks"]
+            self.assertEqual(len(ins), 1)
+            self.assertEqual(ins[0]["reason"], "missing_room_occupancy_history")
+            self.assertEqual(ins[0]["distinct_rooms_observed"], 1)
+            self.assertTrue(ins[0]["automation_started"])
+            self.assertTrue(ins[0]["heating_executed"])
+            self.assertIsNotNone(ins[0]["heating_executed_cst"])
+
+    def test_h6_04_h6_05_multiple_unlocks_exclusive_event_ownership(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "multiple_unlocks.sqlite"
+            t0 = float(math.ceil((H6_CUTOVER_TS + 3600.0) / 10.0) * 10)
+            indoor_t = t0 + 260.0
+            ext_t = t0 + 300.0  # 40s after indoor unlock
+            rows = _baseline_hvac_rows(t0, duration_min=30) + [
+                ("switch.zai_jia_mo_shi", t0, "off", None),
+                ("input_boolean.applejia_ting_you_ren", t0, "off", None),
+                ("input_boolean.quan_wu_you_ren", t0, "off", None),
+                ("binary_sensor.xiaomi_cn_820720333_p1_occupancy_status_p_2_1", t0, "off", None),
+                ("binary_sensor.linp_cn_1009370131_hb01_occupancy_status_p_2_1", t0, "off", None),
+                (
+                    "event.loock_cn_1034598629_t1_lock_opened_e_2_1",
+                    t0 + 60.0,
+                    datetime.datetime.fromtimestamp(t0 + 60.0, CST).isoformat(),
+                    {"event_type": "开锁", "操作方式": 1},
+                ),
+                (
+                    "event.loock_cn_1034598629_t1_lock_opened_e_2_1",
+                    indoor_t,
+                    datetime.datetime.fromtimestamp(indoor_t, CST).isoformat(),
+                    {"event_type": "开锁", "操作方式": 11},
+                ),
+                (
+                    "event.loock_cn_1034598629_t1_lock_opened_e_2_1",
+                    ext_t,
+                    datetime.datetime.fromtimestamp(ext_t, CST).isoformat(),
+                    {"event_type": "开锁", "操作方式": 1},
+                ),
+                ("input_boolean.quan_wu_you_ren", ext_t + 10.0, "on", None),
+                ("binary_sensor.xiaomi_cn_820720333_p1_occupancy_status_p_2_1", ext_t + 15.0, "on", None),
+                ("binary_sensor.linp_cn_1009370131_hb01_occupancy_status_p_2_1", ext_t + 45.0, "on", None),
+                ("switch.zai_jia_mo_shi", ext_t + 140.0, "on", None),
+                ("number.zhi_re_gong_shui_she_ding_dian", ext_t + 140.0, "36.0", None),
+                ("number.xin_feng_feng_su", ext_t + 140.0, "75", None),
+            ]
+            for _, _, _, _, _, cli_eid, _, home_c, away_c in _LITERAL_ZONES:
+                rows.append((cli_eid, t0, "heat", {"temperature": away_c}))
+                rows.append((cli_eid, ext_t + 140.0, "heat", {"temperature": home_c}))
+            events = [
+                ("automation_triggered", ext_t + 0.1, {"entity_id": "automation.quan_wu_men_suo_dao_jia_cun_zai_dou_di"}),
+                ("script_started", ext_t + 135.1, {"entity_id": "script.hvac_apply_home_heating"}),
+            ]
+            _create_mini_recorder_db(db, rows, events)
+            fpt = self._fpt_by_id(analyze_from_sqlite(db))
+            self.assertEqual(fpt["H6-04"]["status"], FPTStatus.PASS.value)
+            self.assertEqual(fpt["H6-05"]["status"], FPTStatus.PASS.value)
+            self.assertEqual(fpt["H6-05"]["indoor_unlock_suppressed_count"], 1)
+            self.assertEqual(fpt["H6-05"]["indoor_unlock_false_triggers"], 0)
+
+    def test_h6_02_guarded_catchup_in_window_detected_under_hours_clip(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "guard_clip.sqlite"
+            t0 = float(math.ceil((H6_CUTOVER_TS + 3600.0) / 10.0) * 10)
+            rows = _baseline_hvac_rows(t0, duration_min=40) + [
+                ("switch.zai_jia_mo_shi", t0, "on", None),
+                ("input_boolean.applejia_ting_you_ren", t0, "off", None),
+                ("input_boolean.quan_wu_you_ren", t0, "off", None),
+                ("binary_sensor.kong_diao_shuang_yuan_wu_ren_que_ren", t0, "off", None),
+            ]
+            # home_heating guard at t0 means 20m edge at t0+20m is blocked until t0+30m,
+            # which falls INSIDE a 15-minute (--hours 0.25 -> [t0+25m, t0+40m]) trailing window!
+            events = [
+                ("script_started", t0, {"entity_id": "script.hvac_apply_home_heating"}),
+            ]
+            _create_mini_recorder_db(db, rows, events)
+            fpt = self._fpt_by_id(analyze_from_sqlite(db, hours=0.25))
+            self.assertEqual(fpt["H6-02"]["status"], FPTStatus.FAIL.value)
+            self.assertEqual(fpt["H6-05"]["status"], FPTStatus.FAIL.value)
+            self.assertEqual(len(fpt["H6-05"]["missed_away_setbacks"]), 1)
+            self.assertEqual(
+                fpt["H6-05"]["missed_away_setbacks"][0],
+                datetime.datetime.fromtimestamp(t0 + 1800.0, CST).strftime("%Y-%m-%dT%H:%M:%S+08:00"),
+            )
+
     def test_h6_all_branches_pass_when_valid_samples_present(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "h6_full_pass.sqlite"

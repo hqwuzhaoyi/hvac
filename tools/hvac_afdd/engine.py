@@ -1000,13 +1000,13 @@ def _compute_fpt_matrix(
     dual_rises_post: list[float] = []
     prev_d: str | None = None
     for t, st in zip(ts_dual, v_dual):
-        if t >= h6_eval_start_ts and st == "on" and prev_d in ("off", "unknown") and not _near_restart(t, restart_windows):
+        if t >= H6_CUTOVER_TS and st == "on" and prev_d in ("off", "unknown") and not _near_restart(t, restart_windows):
             dual_rises_post.append(t)
         prev_d = st
 
     # Derive both-off intervals post-cutover from whole_home + apple presence.
     both_off_20m_edges: list[tuple[float, float]] = []  # (edge_20m_ts, episode_end_ts)
-    pres_ts = sorted({t for t in (*ts_qw, *ts_apple) if t >= h6_eval_start_ts - 1800.0})
+    pres_ts = sorted({t for t in (*ts_qw, *ts_apple) if t >= H6_CUTOVER_TS - 1800.0})
     if pres_ts:
         both_start: float | None = None
         for t in pres_ts:
@@ -1060,10 +1060,12 @@ def _compute_fpt_matrix(
     }
 
     for edge_ts, ep_end_ts in candidate_20m_edges:
-        if edge_ts < h6_eval_start_ts:
+        if edge_ts < H6_CUTOVER_TS:
             continue
         hm_at_edge = _val_at(ts_home, v_home, edge_ts)
         if hm_at_edge == "off":
+            if edge_ts < h6_eval_start_ts:
+                continue
             obs_end = min(edge_ts + 90.0, dataset.window_end_ts)
             dup_exec = _has_away_setback_execution(edge_ts - 2.0, obs_end)
             rearm_warns = _extract_hvac_presence_warnings(dataset.events, edge_ts - 2.0, obs_end)
@@ -1093,6 +1095,8 @@ def _compute_fpt_matrix(
                     if not res["passed"]:
                         missed_away_setbacks.append(format_cst(t_catchup))
         else:
+            if edge_ts < h6_eval_start_ts:
+                continue
             if (edge_ts + 120.0) > dataset.window_end_ts:
                 censored_incomplete_trials["H6-01"] += 1
             else:
@@ -1167,130 +1171,188 @@ def _compute_fpt_matrix(
     home_ext_unlock_false_triggers = 0
 
     lock_samples = dataset.series.get(CORE_ENTITIES["lock_opened_event"], ())
+    unlock_records: list[Any] = []
     prev_lock_st: str | None = None
     for s in lock_samples:
-        if s.ts < h6_eval_start_ts:
-            if s.state_text not in (None, "", "unavailable", "unknown"):
-                prev_lock_st = s.state_text
-            continue
         if s.state_text in (None, "", "unavailable", "unknown"):
             continue
+        if s.ts < H6_CUTOVER_TS:
+            prev_lock_st = s.state_text
+            continue
         if prev_lock_st is not None and s.state_text != prev_lock_st:
-            ev_type = s.attrs.get("event_type")
-            method = s.attrs.get("操作方式")
-            is_fresh = True
-            try:
-                ev_dt = s.state_text.replace("Z", "+00:00")
-                ev_ts_parsed = datetime.datetime.fromisoformat(ev_dt).timestamp()
-                is_fresh = abs(s.ts - ev_ts_parsed) <= 120.0
-            except Exception:
-                is_fresh = False
+            unlock_records.append(s)
+        prev_lock_st = s.state_text
 
-            lock_auto_started_events = sorted(
-                ev.ts
-                for ev in dataset.events
-                if (s.ts - 1.0) <= ev.ts <= (s.ts + 365.0)
-                and ev.event_type == "automation_triggered"
-                and ev.data.get("entity_id") == H6_AUTOMATION_ENTITIES["lock_fallback"]
+    owned_autos_by_idx: list[list[float]] = [[] for _ in unlock_records]
+    owned_heating_by_idx: list[list[float]] = [[] for _ in unlock_records]
+    assigned_auto_events: list[tuple[float, int]] = []
+
+    all_lock_auto_ts = sorted(
+        ev.ts
+        for ev in dataset.events
+        if ev.event_type == "automation_triggered"
+        and ev.data.get("entity_id") == H6_AUTOMATION_ENTITIES["lock_fallback"]
+    )
+    for t_auto in all_lock_auto_ts:
+        owner_idx: int | None = None
+        for idx, u in enumerate(unlock_records):
+            if (u.ts - 1.0) <= t_auto <= (u.ts + 365.0):
+                owner_idx = idx
+        if owner_idx is not None:
+            owned_autos_by_idx[owner_idx].append(t_auto)
+            assigned_auto_events.append((t_auto, owner_idx))
+
+    all_non_apple_heating_ts = sorted(
+        ev.ts
+        for ev in dataset.events
+        if (
+            (ev.event_type == "script_started" and ev.data.get("entity_id") == H6_SCRIPT_ENTITIES["home_heating"])
+            or (
+                ev.event_type == "call_service"
+                and ev.data.get("domain") == "script"
+                and ev.data.get("service") == "hvac_apply_home_heating"
             )
-            fallback_heating_events = sorted(
-                ev.ts
-                for ev in dataset.events
-                if s.ts < ev.ts <= (s.ts + 375.0)
-                and (
-                    (ev.event_type == "script_started" and ev.data.get("entity_id") == H6_SCRIPT_ENTITIES["home_heating"])
-                    or (
-                        ev.event_type == "call_service"
-                        and ev.data.get("domain") == "script"
-                        and ev.data.get("service") == "hvac_apply_home_heating"
-                    )
-                )
-                and not any(abs(ev.ts - ap_t) <= 5.0 for ap_t in apple_recovery_ts)
-            )
-            lock_obs_end = min(s.ts + 365.0, dataset.window_end_ts)
-            false_trigger = any(
-                (s.ts - 1.0) <= t <= lock_obs_end for t in lock_auto_started_events
-            ) or any(s.ts < t <= lock_obs_end for t in fallback_heating_events)
-            hm_now = _val_at(ts_home, v_home, s.ts)
-            ap_now = _val_at(ts_apple, v_apple, s.ts)
-            if ev_type == "开锁" and (method in (11, None) or not is_fresh):
+        )
+        and not any(abs(ev.ts - ap_t) <= 5.0 for ap_t in apple_recovery_ts)
+    )
+    for t_heat in all_non_apple_heating_ts:
+        owner_idx = None
+        for t_auto, a_owner in assigned_auto_events:
+            u_a = unlock_records[a_owner]
+            if t_auto <= t_heat <= (t_auto + 375.0) and u_a.ts < t_heat <= (u_a.ts + 375.0):
+                owner_idx = a_owner
+        if owner_idx is None:
+            for idx, u in enumerate(unlock_records):
+                if u.ts < t_heat <= (u.ts + 375.0):
+                    owner_idx = idx
+        if owner_idx is not None:
+            owned_heating_by_idx[owner_idx].append(t_heat)
+
+    for idx, s in enumerate(unlock_records):
+        if s.ts < h6_eval_start_ts:
+            continue
+        assert s.state_text is not None
+        ev_type = s.attrs.get("event_type")
+        method = s.attrs.get("操作方式")
+        is_fresh = True
+        try:
+            ev_dt = s.state_text.replace("Z", "+00:00")
+            ev_ts_parsed = datetime.datetime.fromisoformat(ev_dt).timestamp()
+            is_fresh = abs(s.ts - ev_ts_parsed) <= 120.0
+        except Exception:
+            is_fresh = False
+
+        owned_autos = owned_autos_by_idx[idx]
+        owned_heating = owned_heating_by_idx[idx]
+        lock_obs_end = min(s.ts + 365.0, dataset.window_end_ts)
+        false_trigger = any(
+            (s.ts - 1.0) <= t <= lock_obs_end for t in owned_autos
+        ) or any(s.ts < t <= lock_obs_end for t in owned_heating)
+        hm_now = _val_at(ts_home, v_home, s.ts)
+        ap_now = _val_at(ts_apple, v_apple, s.ts)
+        if ev_type == "开锁" and (method in (11, None) or not is_fresh):
+            if false_trigger:
+                indoor_unlock_false_triggers += 1
+            elif (s.ts + 365.0) > dataset.window_end_ts:
+                censored_incomplete_trials["H6-05"] += 1
+            else:
+                indoor_unlock_suppressed += 1
+        elif ev_type == "开锁" and is_fresh and method not in (11, None):
+            if hm_now != "off" or ap_now != "off":
                 if false_trigger:
-                    indoor_unlock_false_triggers += 1
+                    home_ext_unlock_false_triggers += 1
                 elif (s.ts + 365.0) > dataset.window_end_ts:
                     censored_incomplete_trials["H6-05"] += 1
                 else:
-                    indoor_unlock_suppressed += 1
-            elif ev_type == "开锁" and is_fresh and method not in (11, None):
-                if hm_now != "off" or ap_now != "off":
-                    if false_trigger:
-                        home_ext_unlock_false_triggers += 1
-                    elif (s.ts + 365.0) > dataset.window_end_ts:
-                        censored_incomplete_trials["H6-05"] += 1
-                    else:
-                        home_ext_unlock_suppressed += 1
-                elif _is_heating_at(s.ts):
-                    def _eval_h6_04_landing(
-                        t_land: float,
-                        qualified_ts: float | None,
-                        *,
-                        false_execution: bool = False,
-                    ) -> None:
-                        if (t_land + 120.0) > dataset.window_end_ts:
-                            censored_incomplete_trials["H6-04"] += 1
-                            return
-                        t_chk = t_land + 90.0
-                        hm_post = _val_at(ts_home, v_home, t_chk)
-                        s_1062 = _val_at(ts_1062, v_1062, t_chk)
-                        s_fan = _val_at(ts_fan, v_fan, t_chk)
-                        rooms = {z.climate_entity_legacy: _val_at(*climates[z.climate_entity_legacy], t_chk) for z in ZONES}
-                        warns = _extract_hvac_presence_warnings(dataset.events, s.ts, t_land + 120.0)
-                        auto_started = bool(lock_auto_started_events)
-                        heating_executed = bool(fallback_heating_events)
-                        passed = (
-                            not false_execution
-                            and auto_started
-                            and heating_executed
-                            and hm_post == "on"
-                            and s_1062 == 36.0
-                            and s_fan == 75.0
-                            and all(rooms[z.climate_entity_legacy] == z.home_target_c for z in ZONES)
-                            and not warns
-                        )
-                        h6_04_trials.append({
-                            "cst": format_cst(s.ts),
-                            "qualified_cst": format_cst(qualified_ts) if qualified_ts is not None else None,
-                            "passed": passed,
-                            "automation_started": auto_started,
-                            "heating_script_executed": heating_executed,
-                            "false_fallback_execution": false_execution,
-                            "home_mode_post": hm_post,
-                            "1062": s_1062,
-                            "fan": s_fan,
-                            "warnings": len(warns),
-                        })
+                    home_ext_unlock_suppressed += 1
+            elif _is_heating_at(s.ts):
+                def _eval_h6_04_landing(
+                    t_land: float,
+                    qualified_ts: float | None,
+                    *,
+                    heating_executed: bool,
+                    false_execution: bool = False,
+                    premature_execution: bool = False,
+                ) -> None:
+                    if not false_execution and not premature_execution and (t_land + 120.0) > dataset.window_end_ts:
+                        censored_incomplete_trials["H6-04"] += 1
+                        return
+                    t_chk = min(t_land + 90.0, dataset.window_end_ts)
+                    warn_end = min(t_land + 120.0, dataset.window_end_ts)
+                    hm_post = _val_at(ts_home, v_home, t_chk)
+                    s_1062 = _val_at(ts_1062, v_1062, t_chk)
+                    s_fan = _val_at(ts_fan, v_fan, t_chk)
+                    rooms = {z.climate_entity_legacy: _val_at(*climates[z.climate_entity_legacy], t_chk) for z in ZONES}
+                    warns = _extract_hvac_presence_warnings(dataset.events, s.ts, warn_end)
+                    auto_started = bool(owned_autos)
+                    passed = (
+                        not false_execution
+                        and not premature_execution
+                        and auto_started
+                        and heating_executed
+                        and hm_post == "on"
+                        and s_1062 == 36.0
+                        and s_fan == 75.0
+                        and all(rooms[z.climate_entity_legacy] == z.home_target_c for z in ZONES)
+                        and not warns
+                    )
+                    h6_04_trials.append({
+                        "cst": format_cst(s.ts),
+                        "qualified_cst": format_cst(qualified_ts) if qualified_ts is not None else None,
+                        "passed": passed,
+                        "automation_started": auto_started,
+                        "heating_script_executed": heating_executed,
+                        "false_fallback_execution": false_execution,
+                        "premature_fallback_execution": premature_execution,
+                        "home_mode_post": hm_post,
+                        "1062": s_1062,
+                        "fan": s_fan,
+                        "warnings": len(warns),
+                    })
 
-                    if not has_room_occ_history:
-                        if fallback_heating_events:
-                            _eval_h6_04_landing(fallback_heating_events[0], None)
-                        else:
-                            insufficient_evidence_unlocks.append({
-                                "cst": format_cst(s.ts),
-                                "reason": "missing_room_occupancy_history",
-                                "distinct_rooms_observed": distinct_rooms_observed,
-                            })
-                    else:
-                        t_fire = _qualify_lock_fallback(s.ts)
-                        if t_fire is not None:
-                            if (s.ts + 360.0) > dataset.window_end_ts and not fallback_heating_events:
-                                censored_incomplete_trials["H6-04"] += 1
-                            else:
-                                t_land = fallback_heating_events[0] if fallback_heating_events else t_fire
-                                _eval_h6_04_landing(t_land, t_fire)
-                        elif fallback_heating_events:
-                            _eval_h6_04_landing(fallback_heating_events[0], None, false_execution=True)
-                        elif (s.ts + 360.0) > dataset.window_end_ts:
+                if not has_room_occ_history:
+                    insufficient_evidence_unlocks.append({
+                        "cst": format_cst(s.ts),
+                        "reason": "missing_room_occupancy_history",
+                        "distinct_rooms_observed": distinct_rooms_observed,
+                        "automation_started": bool(owned_autos),
+                        "heating_executed": bool(owned_heating),
+                        "heating_executed_cst": format_cst(owned_heating[0]) if owned_heating else None,
+                    })
+                else:
+                    t_fire = _qualify_lock_fallback(s.ts)
+                    if t_fire is not None:
+                        premature_heating_events = [t for t in owned_heating if t < (t_fire - 1.0)]
+                        post_qual_heating_events = [t for t in owned_heating if t >= (t_fire - 1.0)]
+                        if premature_heating_events:
+                            _eval_h6_04_landing(
+                                premature_heating_events[0],
+                                t_fire,
+                                heating_executed=True,
+                                false_execution=True,
+                                premature_execution=True,
+                            )
+                        elif (s.ts + 360.0) > dataset.window_end_ts and not post_qual_heating_events:
                             censored_incomplete_trials["H6-04"] += 1
-        prev_lock_st = s.state_text
+                        else:
+                            t_land = post_qual_heating_events[0] if post_qual_heating_events else t_fire
+                            _eval_h6_04_landing(
+                                t_land,
+                                t_fire,
+                                heating_executed=bool(post_qual_heating_events),
+                                false_execution=False,
+                                premature_execution=False,
+                            )
+                    elif owned_heating:
+                        _eval_h6_04_landing(
+                            owned_heating[0],
+                            None,
+                            heating_executed=True,
+                            false_execution=True,
+                            premature_execution=False,
+                        )
+                    elif (s.ts + 360.0) > dataset.window_end_ts:
+                        censored_incomplete_trials["H6-04"] += 1
 
     # H6-05 single-source Apple drop protection post-cutover.
     apple_single_drop_protected = 0
