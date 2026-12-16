@@ -10,7 +10,7 @@ import math
 import statistics
 from typing import Iterable, Sequence
 
-from tools.hvac_afdd.domain import EngineStateMachine
+from tools.hvac_afdd.domain import EngineStateMachine, PEStatus
 
 # Lemmon (2003) R410A saturation ancillaries (CoolProp reference)
 _R410A_TC_K = 344.494
@@ -228,37 +228,83 @@ def _dln_pws_dt(temp_c: float, allow_ice: bool = True) -> float:
     return -c8 / (tk * tk) + c10 + 2.0 * c11 * tk + 3.0 * c12 * tk * tk + c13 / tk
 
 
+_VALID_RH_BASES = ("ashrae_ice_below_zero", "wmo_liquid")
+
+
 def humidity_ratio_g_kg(
     temp_c: float,
     rh_pct: float,
     p_atm_kpa: float = STD_ATM_KPA,
+    *,
+    rh_basis: str = "ashrae_ice_below_zero",
 ) -> float | None:
     """Compute humidity ratio W (g water / kg dry air) at standard or specified pressure."""
+    if rh_basis not in _VALID_RH_BASES:
+        raise ValueError(f"Unsupported rh_basis: {rh_basis!r}")
     if rh_pct < 0.0:
         return None
-    pw = max(1e-7, (rh_pct / 100.0) * ashrae_pws_kpa(temp_c, allow_ice=True))
+    allow_ice = rh_basis == "ashrae_ice_below_zero"
+    pw = max(1e-7, (rh_pct / 100.0) * ashrae_pws_kpa(temp_c, allow_ice=allow_ice))
     if pw >= p_atm_kpa - 0.1:
         return None
     return 621.945 * pw / (p_atm_kpa - pw)
 
 
-def dew_point_c(temp_c: float, rh_pct: float) -> float | None:
-    """Invert ASHRAE Hyland-Wexler via Newton-Raphson (<0.01°C precision)."""
+def dew_point_c(
+    temp_c: float,
+    rh_pct: float,
+    *,
+    over_ice_below_zero: bool = True,
+    rh_basis: str = "ashrae_ice_below_zero",
+) -> float | None:
+    """Invert ASHRAE Hyland-Wexler via safeguarded Newton-Raphson (<0.01°C precision).
+
+    Defaults to ASHRAE Handbook Fundamentals Ch. 1 §5 convention (frost point over ice
+    for saturation temperatures < 0°C, liquid water for >= 0°C, and ice-based RH below 0°C).
+    """
+    if rh_basis not in _VALID_RH_BASES:
+        raise ValueError(f"Unsupported rh_basis: {rh_basis!r}")
     if rh_pct <= 0.1:
         return None
-    pw_kpa = (rh_pct / 100.0) * ashrae_pws_kpa(temp_c, allow_ice=False)
+    input_allow_ice = rh_basis == "ashrae_ice_below_zero"
+    pw_kpa = (rh_pct / 100.0) * ashrae_pws_kpa(temp_c, allow_ice=input_allow_ice)
     target_ln_p = math.log(pw_kpa * 1000.0)
-    gamma = math.log(rh_pct / 100.0) + (17.625 * temp_c) / (243.04 + temp_c)
-    td = (243.04 * gamma) / (17.625 - gamma)
-    for _ in range(12):
-        # True dew point uses liquid water curve consistently across freezing.
-        cur_ln_p = math.log(ashrae_pws_kpa(td, allow_ice=False) * 1000.0)
-        diff = cur_ln_p - target_ln_p
-        if abs(diff) < 1e-10:
+
+    def _residual(t: float) -> float:
+        return math.log(ashrae_pws_kpa(t, allow_ice=over_ice_below_zero) * 1000.0) - target_ln_p
+
+    lo, hi = -100.0, 120.0
+    while _residual(lo) > 0.0 and lo > -200.0:
+        lo -= 50.0
+    while _residual(hi) < 0.0 and hi < 250.0:
+        hi += 50.0
+
+    denom = 243.04 + temp_c
+    if abs(denom) > 1e-6:
+        gamma = math.log(rh_pct / 100.0) + (17.625 * temp_c) / denom
+        td = (243.04 * gamma) / (17.625 - gamma) if abs(17.625 - gamma) > 1e-6 else 0.5 * (lo + hi)
+    else:
+        td = 0.5 * (lo + hi)
+    if not (lo < td < hi):
+        td = 0.5 * (lo + hi)
+
+    for _ in range(60):
+        val = _residual(td)
+        if abs(val) < 1e-11 or (hi - lo) < 1e-9:
             break
-        deriv = _dln_pws_dt(td, allow_ice=False)
-        td -= diff / deriv
+        if val < 0.0:
+            lo = td
+        else:
+            hi = td
+        deriv = _dln_pws_dt(td, allow_ice=over_ice_below_zero)
+        cand = td - val / deriv if abs(deriv) > 1e-12 else 0.5 * (lo + hi)
+        td = cand if lo < cand < hi else 0.5 * (lo + hi)
     return td
+
+
+def supercooled_dew_point_c(temp_c: float, rh_pct: float) -> float | None:
+    """Explicit liquid-water supercooled dew point below 0°C (WMO liquid RH basis)."""
+    return dew_point_c(temp_c, rh_pct, over_ice_below_zero=False, rh_basis="wmo_liquid")
 
 
 def summer_condensation_margin(
@@ -859,15 +905,16 @@ def _eval_rc_trajectory_rmse(
 
 def fit_rc_trajectory_ode(
     iv_lists: Sequence[Sequence[dict[str, float]]],
-) -> dict[str, float | int | None]:
+) -> dict[str, float | int | str | None]:
     """Fit 2-param thermal balance RC model dT/dt = a*(T57 - T) - b*(T - Tout) via Trajectory-ODE."""
     non_empty = [ivs for ivs in iv_lists if ivs]
     n_iv = sum(len(ivs) for ivs in non_empty)
     if n_iv == 0:
         return {
-            "a_h_inv": 0.0,
-            "b_h_inv": 0.0,
-            "eta": 0.0,
+            "status": PEStatus.PE_UNEXCITED.value,
+            "a_h_inv": None,
+            "b_h_inv": None,
+            "eta": None,
             "t_eq_at_36_2_C": None,
             "train_traj_rmse_C": None,
             "n_intervals": 0,
@@ -894,6 +941,7 @@ def fit_rc_trajectory_ode(
     eta = (a / k_tot) if k_tot > 0.0 else 0.0
     t_eq = ((a * 36.0 + b * 2.0) / k_tot) if k_tot > 0.0 else None
     return {
+        "status": PEStatus.EXCITED.value,
         "a_h_inv": round(a, 4),
         "b_h_inv": round(b, 4),
         "eta": round(eta, 4),
@@ -1242,6 +1290,7 @@ def scan_cooccurrence_fisher(
     win_radius_sec: float = 300.0,
     bin_sec: float = 600.0,
     fdr_alpha: float = 0.05,
+    background_regime: str = "all_clean_regimes",
 ) -> dict[str, object]:
     """Scan whole-home transitions in 10-min event windows vs matched background bins.
 
@@ -1249,7 +1298,10 @@ def scan_cooccurrence_fisher(
     with one-sided Fisher exact test and Benjamini-Hochberg FDR across all tested entities.
     """
     if not event_ts_list or not bg_intervals:
+        status = "NO_EVENTS" if not event_ts_list else "NO_BACKGROUND"
         return {
+            "status": status,
+            "background_regime": background_regime,
             "n_events": len(event_ts_list),
             "win_minutes": 0.0,
             "bg_minutes": round(sum(b - a for a, b in bg_intervals) / 60.0, 2),
@@ -1327,6 +1379,8 @@ def scan_cooccurrence_fisher(
     )
     sig_non_hvac = [c for c in non_hvac if float(c["q_fisher"]) < fdr_alpha]
     return {
+        "status": "TESTED",
+        "background_regime": background_regime,
         "n_events": n_ev,
         "win_minutes": round(t_win / 60.0, 2),
         "bg_minutes": round(t_bg / 60.0, 2),

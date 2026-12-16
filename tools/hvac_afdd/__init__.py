@@ -1,6 +1,11 @@
 """Deterministic read-only HVAC MBCx/AFDD diagnostic package (pure Python 3 stdlib)."""
 
-from tools.hvac_afdd.acquire import acquire_from_r2_live, acquire_from_sqlite, parse_fc03_csv
+from tools.hvac_afdd.acquire import (
+    acquire_from_r2_live,
+    acquire_from_sqlite,
+    parse_fc03_csv,
+    validate_ssh_host,
+)
 from tools.hvac_afdd.domain import (
     CST,
     H6_CUTOVER_ISO,
@@ -37,6 +42,7 @@ from tools.hvac_afdd.physics import (
     r410a_psat_gauge_bar,
     scan_cooccurrence_fisher,
     summer_condensation_margin,
+    supercooled_dew_point_c,
 )
 
 __all__ = [
@@ -74,4 +80,6 @@ __all__ = [
     "scan_cooccurrence_fisher",
     "serialize_report",
     "summer_condensation_margin",
+    "supercooled_dew_point_c",
+    "validate_ssh_host",
 ]

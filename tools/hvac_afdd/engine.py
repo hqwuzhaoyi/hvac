@@ -21,6 +21,7 @@ from tools.hvac_afdd.domain import (
     H6_CUTOVER_ISO,
     H6_CUTOVER_TS,
     H6_SCRIPT_ENTITIES,
+    OCCUPANCY_SENSOR_ROOMS,
     REGISTER_SCALING,
     REGISTER_TO_RECORDER_ENTITY,
     SCHEMA_VERSION,
@@ -426,34 +427,85 @@ def _compute_lags(dataset: AcquiredDataset) -> dict[str, Any]:
                 step_events.append(ts)
             prev_val = val
 
-    post_mix_windows: list[tuple[str, list[float], list[float]]] = []
+    post_mix_windows: list[tuple[str, list[float], list[float], dict[str, Any]]] = []
+    skipped_windows: list[dict[str, Any]] = []
     for t_step in step_events:
         w0 = t_step + 180.0
         w1 = t_step + 2700.0
+        ts_str = format_cst(t_step)
         gs_match = next(
-            (g for g in gs10 if float(g["start_ts"]) <= w0 and float(g["end_ts"]) >= t_step + 900.0),  # type: ignore[arg-type]
+            (g for g in gs10 if float(g["start_ts"]) <= t_step <= float(g["end_ts"])),  # type: ignore[arg-type]
             None,
         )
         if gs_match is None:
+            gs_match = next(
+                (g for g in gs10 if float(g["start_ts"]) <= w1 and float(g["end_ts"]) >= w0),  # type: ignore[arg-type]
+                None,
+            )
+        if gs_match is None:
+            skipped_windows.append({
+                "step_cst": ts_str,
+                "reason": "no_covering_segment",
+                "actual_start_offset_sec": None,
+                "actual_end_offset_sec": None,
+                "actual_duration_sec": 0.0,
+                "n_valid_pairs": 0,
+                "n_missing_pairs": 0,
+                "max_gap_sec": None,
+                "contiguous": False,
+            })
             continue
         times: list[float] = gs_match["times"]  # type: ignore[assignment]
         cols: dict[str, list[float | None]] = gs_match["cols"]  # type: ignore[assignment]
-        u_win: list[float] = []
-        y_win: list[float] = []
+        in_w_count = 0
+        valid_pts: list[tuple[float, float, float]] = []
         for idx, t in enumerate(times):
             if w0 <= t <= w1:
+                in_w_count += 1
                 u_v, y_v = cols["1057"][idx], cols["1060"][idx]
                 if u_v is not None and y_v is not None:
-                    u_win.append(u_v)
-                    y_win.append(y_v)
-        if len(u_win) >= 30:
-            post_mix_windows.append((format_cst(t_step), u_win, y_win))
+                    valid_pts.append((t, u_v, y_v))
+
+        n_missing_pairs = in_w_count - len(valid_pts)
+        if valid_pts:
+            actual_start_offset = round(valid_pts[0][0] - t_step, 1)
+            actual_end_offset = round(valid_pts[-1][0] - t_step, 1)
+            actual_duration = round(valid_pts[-1][0] - valid_pts[0][0], 1)
+            gaps = [valid_pts[i + 1][0] - valid_pts[i][0] for i in range(len(valid_pts) - 1)]
+            max_gap = round(max(gaps), 1) if gaps else 0.0
+        else:
+            actual_start_offset = None
+            actual_end_offset = None
+            actual_duration = 0.0
+            max_gap = None
+        contiguous = n_missing_pairs == 0 and len(valid_pts) >= 2 and max_gap is not None and max_gap <= 10.5
+        cov = {
+            "actual_start_offset_sec": actual_start_offset,
+            "actual_end_offset_sec": actual_end_offset,
+            "actual_duration_sec": actual_duration,
+            "n_valid_pairs": len(valid_pts),
+            "n_missing_pairs": n_missing_pairs,
+            "max_gap_sec": max_gap,
+            "contiguous": contiguous,
+        }
+        if n_missing_pairs > 0 or (max_gap is not None and max_gap > 10.5):
+            skipped_windows.append({"step_cst": ts_str, "reason": "gap_detected", **cov})
+            continue
+        if actual_duration < 1800.0 or len(valid_pts) < 181:
+            skipped_windows.append({"step_cst": ts_str, "reason": "insufficient_duration", **cov})
+            continue
+        post_mix_windows.append((
+            ts_str,
+            [u for _, u, _ in valid_pts],
+            [y for _, _, y in valid_pts],
+            cov,
+        ))
 
     if post_mix_windows:
-        fopdt_joint = fit_fopdt_post_mixing([(u, y) for _, u, y in post_mix_windows], dt=10.0)
+        fopdt_joint = fit_fopdt_post_mixing([(u, y) for _, u, y, _ in post_mix_windows], dt=10.0)
         per_step = {
-            ts_str: fit_fopdt_post_mixing([(u, y)], dt=10.0)
-            for ts_str, u, y in post_mix_windows
+            ts_str: {**fit_fopdt_post_mixing([(u, y)], dt=10.0), **cov}
+            for ts_str, u, y, cov in post_mix_windows
         }
         holdout = None
         if len(post_mix_windows) >= 2:
@@ -473,12 +525,14 @@ def _compute_lags(dataset: AcquiredDataset) -> dict[str, Any]:
             "joint_fit": fopdt_joint,
             "per_step": per_step,
             "step1_to_step2_holdout": holdout,
+            "skipped_windows": skipped_windows,
         }
     else:
         fopdt_block = {
             "status": PEStatus.PE_UNEXCITED.value,
             "window": "T_step+3m .. T_step+45m (post-initial-mixing)",
             "n_steps": 0,
+            "skipped_windows": skipped_windows,
         }
 
     return {
@@ -556,6 +610,7 @@ def _compute_zone_gain(
 
     zones_out: dict[str, Any] = {}
     ranking_rows: list[dict[str, Any]] = []
+    unexcited_zones: list[dict[str, Any]] = []
 
     for z in ZONES:
         tz = _valid_num_pts(dataset, z.temp_entity)
@@ -594,15 +649,24 @@ def _compute_zone_gain(
             "traj_ode_rc_yuhuatai_fallback": fallback_fit,
             "holdout_mae_C": holdout_metrics,
         }
-        ranking_rows.append({
-            "zone_id": z.zone_id.value,
-            "physical_room_cn": z.physical_room_cn,
-            "group_base_addr": z.group_base_addr,
-            "a_h_inv": fit["a_h_inv"],
-            "b_h_inv": fit["b_h_inv"],
-            "eta": fit["eta"],
-            "t_eq_at_36_2_C": fit["t_eq_at_36_2_C"],
-        })
+        if fit.get("status") == PEStatus.EXCITED.value and int(fit.get("n_intervals") or 0) > 0:
+            ranking_rows.append({
+                "zone_id": z.zone_id.value,
+                "physical_room_cn": z.physical_room_cn,
+                "group_base_addr": z.group_base_addr,
+                "a_h_inv": fit["a_h_inv"],
+                "b_h_inv": fit["b_h_inv"],
+                "eta": fit["eta"],
+                "t_eq_at_36_2_C": fit["t_eq_at_36_2_C"],
+            })
+        else:
+            unexcited_zones.append({
+                "zone_id": z.zone_id.value,
+                "physical_room_cn": z.physical_room_cn,
+                "group_base_addr": z.group_base_addr,
+                "status": fit.get("status", PEStatus.PE_UNEXCITED.value),
+                "n_intervals": int(fit.get("n_intervals") or 0),
+            })
 
     ranking = sorted(
         ranking_rows,
@@ -625,6 +689,7 @@ def _compute_zone_gain(
         ),
         "zones": zones_out,
         "hydraulic_effectiveness_ranking": ranking,
+        "unexcited_zones": unexcited_zones,
     }
 
 
@@ -806,6 +871,122 @@ def _compute_fpt_matrix(
         )
         return {"cst": format_cst(t), "passed": ok, "home_mode": hm, "1062": s_1062, "fan": s_fan, "warnings": len(warns)}
 
+    def _has_away_setback_execution(t0: float, t1: float) -> bool:
+        return any(
+            t0 <= ev.ts <= t1
+            and (
+                (ev.event_type == "script_started" and ev.data.get("entity_id") == H6_SCRIPT_ENTITIES["away_setback"])
+                or (
+                    ev.event_type == "automation_triggered"
+                    and ev.data.get("entity_id") == H6_AUTOMATION_ENTITIES["away_setback"]
+                )
+                or (
+                    ev.event_type == "call_service"
+                    and ev.data.get("domain") == "script"
+                    and ev.data.get("service") == "hvac_apply_away_setback"
+                )
+            )
+            for ev in dataset.events
+        )
+
+    def _continuous_on_intervals(
+        ts_seq: Sequence[float],
+        val_seq: Sequence[str],
+        end_ts: float,
+    ) -> list[tuple[float, float, bool]]:
+        intervals: list[tuple[float, float, bool]] = []
+        on_start: float | None = None
+        for t, st in zip(ts_seq, val_seq):
+            if st == "on" and on_start is None:
+                on_start = t
+            elif st != "on" and on_start is not None:
+                intervals.append((on_start, t, True))
+                on_start = None
+        if on_start is not None:
+            intervals.append((on_start, end_ts, False))
+        return intervals
+
+    room_occ_series: dict[str, tuple[tuple[float, ...], tuple[str, ...], str]] = {}
+    for occ_eid, room_label in OCCUPANCY_SENSOR_ROOMS.items():
+        pts = _text_pts(dataset, occ_eid)
+        if pts:
+            ots, ovs = zip(*pts)
+            room_occ_series[occ_eid] = (ots, ovs, room_label)
+    has_room_occ_history = bool(room_occ_series)
+    qw_on_intervals = _continuous_on_intervals(ts_qw, v_qw, dataset.window_end_ts)
+
+    def _qualify_lock_fallback(unlock_ts: float) -> float | None:
+        # (i) First room occupancy transitions to "on" in (unlock_ts, unlock_ts + 180s].
+        first_cands: list[tuple[float, str]] = []
+        for occ_eid in sorted(room_occ_series):
+            ots, ovs, room_label = room_occ_series[occ_eid]
+            for i, (t, st) in enumerate(zip(ots, ovs)):
+                if t <= unlock_ts:
+                    continue
+                if t > unlock_ts + 180.0:
+                    break
+                if st == "on" and (i == 0 or ovs[i - 1] != "on"):
+                    first_cands.append((t, room_label))
+                    break
+        if not first_cands:
+            return None
+        t1, zone_1 = min(first_cands, key=lambda x: (x[0], x[1]))
+
+        # Overlap window of zone_1's triggering "on" interval starting at t1.
+        zone1_ends: list[tuple[float, bool]] = []
+        for ots, ovs, room_label in room_occ_series.values():
+            if room_label != zone_1:
+                continue
+            for on_s, on_e, closed in _continuous_on_intervals(ots, ovs, dataset.window_end_ts):
+                if abs(on_s - t1) <= 1e-6:
+                    zone1_ends.append((on_e, closed))
+        if not zone1_ends:
+            return None
+
+        # (ii) A second distinct room is "on" with last transition >= unlock_ts at <= unlock_ts + 300s.
+        two_room_cands: list[float] = []
+        for ots, ovs, room_label in room_occ_series.values():
+            if room_label == zone_1:
+                continue
+            for on_s, on_e, closed in _continuous_on_intervals(ots, ovs, dataset.window_end_ts):
+                if on_s < unlock_ts or on_s > unlock_ts + 300.0:
+                    continue
+                t_both = max(t1, on_s)
+                if t_both > unlock_ts + 300.0:
+                    continue
+                z2_alive = (t_both < on_e) if closed else (t_both <= on_e)
+                z1_alive = any((t_both < e1) if c1 else (t_both <= e1) for e1, c1 in zone1_ends)
+                if z1_alive and z2_alive:
+                    two_room_cands.append(t_both)
+        if not two_room_cands:
+            return None
+        t_two_rooms = min(two_room_cands)
+
+        # (iii) quan_wu_you_ren continuously "on" >= 120s and (t - unlock_ts) >= 120s in [t_two_rooms, unlock_ts + 360s].
+        fire_cands: list[float] = []
+        for qw_s, qw_e, closed in qw_on_intervals:
+            if (qw_e - qw_s) < 120.0:
+                continue
+            lo = max(t_two_rooms, qw_s + 120.0, unlock_ts + 120.0)
+            hi = min(qw_e - 1e-6 if closed else qw_e, unlock_ts + 360.0)
+            if lo > hi:
+                continue
+            check_pts = {lo}
+            for seq in (ts_home, ts_apple, ts_mode):
+                for ts_cand in seq:
+                    if lo < ts_cand <= hi:
+                        check_pts.add(ts_cand)
+            for cand_t in sorted(check_pts):
+                if (
+                    _val_at(ts_qw, v_qw, cand_t) == "on"
+                    and _val_at(ts_home, v_home, cand_t) == "off"
+                    and _val_at(ts_apple, v_apple, cand_t) == "off"
+                    and _is_heating_at(cand_t)
+                ):
+                    fire_cands.append(cand_t)
+                    break
+        return min(fire_cands) if fire_cands else None
+
     # Build post-cutover dual_away rising edges and continuous both-off 20m episodes.
     dual_rises_post: list[float] = []
     prev_d: str | None = None
@@ -834,17 +1015,19 @@ def _compute_fpt_matrix(
             both_off_20m_edges.append((both_start + 1200.0, dataset.window_end_ts))
 
     # Merge dual_away rising edges and inferred 20m edges (deduplicated within 90s).
-    # Only infer from both_off when dual_away was not already "on" at episode start
-    # (prevents HA restart state persistence from synthesizing a duplicate 20m edge).
+    # Keep all independent corroborated home-heating (zai_jia_mo_shi == "on") episodes even if
+    # dual_away persisted "on" across HA startup; restrict persistence filtering strictly to already-away.
     filtered_both_off = [
         (edge_t, end_t)
         for edge_t, end_t in both_off_20m_edges
-        if _val_at(ts_dual, v_dual, (edge_t - 1200.0) + 5.0) != "on"
+        if (
+            _val_at(ts_home, v_home, edge_t) == "on"
+            or _val_at(ts_dual, v_dual, (edge_t - 1200.0) + 5.0) != "on"
+        )
     ]
     candidate_20m_edges: list[tuple[float, float]] = list(filtered_both_off)
     for dt_rise in dual_rises_post:
         if not any(abs(dt_rise - et) <= 90.0 for et, _ in candidate_20m_edges):
-            # Find when dual_away stayed on until.
             idx_next = bisect.bisect_right(ts_dual, dt_rise)
             end_on = dataset.window_end_ts
             for k in range(idx_next, len(ts_dual)):
@@ -857,30 +1040,55 @@ def _compute_fpt_matrix(
     h6_01_trials: list[dict[str, Any]] = []
     h6_02_trials: list[dict[str, Any]] = []
     already_away_dual_rearm_intercepted: list[str] = []
+    already_away_duplicate_setbacks: list[str] = []
     missed_away_setbacks: list[str] = []
+    censored_incomplete_trials: dict[str, int] = {
+        "H6-01": 0,
+        "H6-02": 0,
+        "H6-03": 0,
+        "H6-04": 0,
+        "H6-05": 0,
+    }
 
     for edge_ts, ep_end_ts in candidate_20m_edges:
         if edge_ts < H6_CUTOVER_TS:
             continue
         hm_at_edge = _val_at(ts_home, v_home, edge_ts)
         if hm_at_edge == "off":
-            already_away_dual_rearm_intercepted.append(format_cst(edge_ts))
+            obs_end = min(edge_ts + 90.0, dataset.window_end_ts)
+            dup_exec = _has_away_setback_execution(edge_ts - 2.0, obs_end)
+            rearm_warns = _extract_hvac_presence_warnings(dataset.events, edge_ts - 2.0, obs_end)
+            if dup_exec:
+                already_away_duplicate_setbacks.append(format_cst(edge_ts))
+            elif (edge_ts + 90.0) > dataset.window_end_ts:
+                censored_incomplete_trials["H6-05"] += 1
+            elif len(rearm_warns) == 0:
+                already_away_dual_rearm_intercepted.append(format_cst(edge_ts))
             continue
         if hm_at_edge != "on" or not _is_heating_at(edge_ts):
             continue
         last_hh = _last_home_heating_before(edge_ts)
         if last_hh is not None and (edge_ts - last_hh) < 1800.0:
             t_catchup = last_hh + 1800.0
-            if ep_end_ts >= t_catchup and _val_at(ts_home, v_home, t_catchup - 1.0) == "on":
-                res = _verify_away_landing(t_catchup)
-                h6_02_trials.append(res)
-                if not res["passed"]:
-                    missed_away_setbacks.append(format_cst(t_catchup))
+            if t_catchup > dataset.window_end_ts:
+                if ep_end_ts >= dataset.window_end_ts and _val_at(ts_home, v_home, dataset.window_end_ts) == "on":
+                    censored_incomplete_trials["H6-02"] += 1
+            elif ep_end_ts >= t_catchup and _val_at(ts_home, v_home, t_catchup - 1.0) == "on":
+                if (t_catchup + 120.0) > dataset.window_end_ts:
+                    censored_incomplete_trials["H6-02"] += 1
+                else:
+                    res = _verify_away_landing(t_catchup)
+                    h6_02_trials.append(res)
+                    if not res["passed"]:
+                        missed_away_setbacks.append(format_cst(t_catchup))
         else:
-            res = _verify_away_landing(edge_ts)
-            h6_01_trials.append(res)
-            if not res["passed"]:
-                missed_away_setbacks.append(format_cst(edge_ts))
+            if (edge_ts + 120.0) > dataset.window_end_ts:
+                censored_incomplete_trials["H6-01"] += 1
+            else:
+                res = _verify_away_landing(edge_ts)
+                h6_01_trials.append(res)
+                if not res["passed"]:
+                    missed_away_setbacks.append(format_cst(edge_ts))
 
     # H6-03: Apple off->on recovery while zai_jia_mo_shi == off & heating (post-cutover).
     h6_03_trials: list[dict[str, Any]] = []
@@ -892,6 +1100,10 @@ def _compute_fpt_matrix(
         if prev_ap == "off" and st == "on" and not _near_restart(t, restart_windows):
             hm_pre = _val_at(ts_home, v_home, t - 0.5)
             if hm_pre == "off" and _is_heating_at(t):
+                if (t + 120.0) > dataset.window_end_ts:
+                    censored_incomplete_trials["H6-03"] += 1
+                    prev_ap = st
+                    continue
                 t_chk = t + 90.0
                 hm_post = _val_at(ts_home, v_home, t_chk)
                 s_1062 = _val_at(ts_1062, v_1062, t_chk)
@@ -931,6 +1143,7 @@ def _compute_fpt_matrix(
 
     # H6-04 & H6-05 lock/single-source protection checks (post-cutover).
     h6_04_trials: list[dict[str, Any]] = []
+    insufficient_evidence_unlocks: list[dict[str, str]] = []
     indoor_unlock_suppressed = 0
     indoor_unlock_false_triggers = 0
     home_ext_unlock_suppressed = 0
@@ -956,12 +1169,14 @@ def _compute_fpt_matrix(
             except Exception:
                 is_fresh = False
 
-            fallback_fired = any(
-                (s.ts - 1.0) <= ev.ts <= (s.ts + 365.0)
+            fallback_events = sorted(
+                ev.ts
+                for ev in dataset.events
+                if (s.ts - 1.0) <= ev.ts <= (s.ts + 365.0)
                 and ev.event_type == "automation_triggered"
                 and ev.data.get("entity_id") == H6_AUTOMATION_ENTITIES["lock_fallback"]
-                for ev in dataset.events
             )
+            fallback_fired = bool(fallback_events)
             hm_now = _val_at(ts_home, v_home, s.ts)
             ap_now = _val_at(ts_apple, v_apple, s.ts)
             if ev_type == "开锁" and (method in (11, None) or not is_fresh):
@@ -974,22 +1189,51 @@ def _compute_fpt_matrix(
                     if fallback_fired:
                         home_ext_unlock_false_triggers += 1
                 elif _is_heating_at(s.ts):
-                    # Away-state valid exterior unlock: qualified if occupancy held or fallback triggered.
-                    qw_st = _val_at(ts_qw, v_qw, s.ts + 240.0)
-                    ap_after = _val_at(ts_apple, v_apple, s.ts + 240.0)
-                    if fallback_fired or (qw_st == "on" and ap_after == "off"):
-                        t_chk = s.ts + 360.0
+                    def _eval_h6_04_landing(t_land: float, qualified_ts: float | None) -> None:
+                        if (t_land + 120.0) > dataset.window_end_ts:
+                            censored_incomplete_trials["H6-04"] += 1
+                            return
+                        t_chk = t_land + 90.0
                         hm_post = _val_at(ts_home, v_home, t_chk)
                         s_1062 = _val_at(ts_1062, v_1062, t_chk)
                         s_fan = _val_at(ts_fan, v_fan, t_chk)
-                        warns = _extract_hvac_presence_warnings(dataset.events, s.ts, t_chk + 30.0)
+                        rooms = {z.climate_entity_legacy: _val_at(*climates[z.climate_entity_legacy], t_chk) for z in ZONES}
+                        warns = _extract_hvac_presence_warnings(dataset.events, s.ts, t_land + 120.0)
                         h6_04_trials.append({
                             "cst": format_cst(s.ts),
-                            "passed": fallback_fired and hm_post == "on" and s_1062 == 36.0 and s_fan == 75.0 and not warns,
+                            "qualified_cst": format_cst(qualified_ts) if qualified_ts is not None else None,
+                            "passed": (
+                                fallback_fired
+                                and hm_post == "on"
+                                and s_1062 == 36.0
+                                and s_fan == 75.0
+                                and all(rooms[z.climate_entity_legacy] == z.home_target_c for z in ZONES)
+                                and not warns
+                            ),
                             "fallback_fired": fallback_fired,
                             "home_mode_post": hm_post,
+                            "1062": s_1062,
+                            "fan": s_fan,
                             "warnings": len(warns),
                         })
+
+                    if not has_room_occ_history:
+                        if fallback_fired:
+                            _eval_h6_04_landing(fallback_events[0], None)
+                        else:
+                            insufficient_evidence_unlocks.append({
+                                "cst": format_cst(s.ts),
+                                "reason": "missing_room_occupancy_history",
+                            })
+                    else:
+                        t_fire = _qualify_lock_fallback(s.ts)
+                        if t_fire is not None:
+                            t_land = fallback_events[0] if fallback_fired else t_fire
+                            _eval_h6_04_landing(t_land, t_fire)
+                        elif fallback_fired:
+                            _eval_h6_04_landing(fallback_events[0], None)
+                        elif (s.ts + 360.0) > dataset.window_end_ts:
+                            censored_incomplete_trials["H6-04"] += 1
         prev_lock_st = s.state_text
 
     # H6-05 single-source Apple drop protection post-cutover.
@@ -1002,9 +1246,12 @@ def _compute_fpt_matrix(
             continue
         if prev_ap == "on" and st == "off" and not _near_restart(t, restart_windows):
             if _val_at(ts_qw, v_qw, t) == "on" and _val_at(ts_home, v_home, t) == "on":
-                apple_single_drop_protected += 1
-                if _val_at(ts_home, v_home, t + 120.0) == "off" and _val_at(ts_qw, v_qw, t + 120.0) == "on":
-                    apple_single_drop_false_setbacks += 1
+                if (t + 120.0) > dataset.window_end_ts:
+                    censored_incomplete_trials["H6-05"] += 1
+                else:
+                    apple_single_drop_protected += 1
+                    if _val_at(ts_home, v_home, t + 120.0) == "off" and _val_at(ts_qw, v_qw, t + 120.0) == "on":
+                        apple_single_drop_false_setbacks += 1
         prev_ap = st
 
     post_warnings = _extract_hvac_presence_warnings(dataset.events, H6_CUTOVER_TS, dataset.window_end_ts)
@@ -1012,6 +1259,7 @@ def _compute_fpt_matrix(
         apple_single_drop_false_setbacks
         + indoor_unlock_false_triggers
         + home_ext_unlock_false_triggers
+        + len(already_away_duplicate_setbacks)
         + len(missed_away_setbacks)
         + len(post_warnings)
     )
@@ -1131,6 +1379,7 @@ def _compute_fpt_matrix(
             "expected": "Both off >=20m in home heating (outside 30m guard) lands away setback cleanly",
             "trials": len(h6_01_trials),
             "passed": sum(1 for x in h6_01_trials if x["passed"]),
+            "censored_incomplete_trials": censored_incomplete_trials["H6-01"],
             "status": _status_from_trials(h6_01_trials),
             "details": h6_01_trials,
         },
@@ -1142,6 +1391,7 @@ def _compute_fpt_matrix(
             "expected": "20m edge blocked by 30m guard catches up on schedule at 30m expiry if still away",
             "trials": len(h6_02_trials),
             "passed": sum(1 for x in h6_02_trials if x["passed"]),
+            "censored_incomplete_trials": censored_incomplete_trials["H6-02"],
             "status": _status_from_trials(h6_02_trials),
             "details": h6_02_trials,
         },
@@ -1153,6 +1403,7 @@ def _compute_fpt_matrix(
             "expected": "Apple off->on while away heating lands 36C/75%/24-25-26-25 with 0 60s rewrites & 0 warnings",
             "trials": len(h6_03_trials),
             "passed": sum(1 for x in h6_03_trials if x["passed"]),
+            "censored_incomplete_trials": censored_incomplete_trials["H6-03"],
             "status": _status_from_trials(h6_03_trials),
             "details": h6_03_trials,
         },
@@ -1164,6 +1415,8 @@ def _compute_fpt_matrix(
             "expected": "Fresh exterior unlock while away & Apple off + 2-room 2m occupancy lands home heating",
             "trials": len(h6_04_trials),
             "passed": sum(1 for x in h6_04_trials if x["passed"]),
+            "censored_incomplete_trials": censored_incomplete_trials["H6-04"],
+            "insufficient_evidence_unlocks": insufficient_evidence_unlocks,
             "status": _status_from_trials(h6_04_trials),
             "details": h6_04_trials,
         },
@@ -1181,7 +1434,9 @@ def _compute_fpt_matrix(
             "home_state_unlock_false_triggers": home_ext_unlock_false_triggers,
             "already_away_dual_rearm_intercepted_count": len(already_away_dual_rearm_intercepted),
             "already_away_dual_rearm_intercepted_cst": already_away_dual_rearm_intercepted,
+            "already_away_duplicate_setbacks": already_away_duplicate_setbacks,
             "missed_away_setbacks": missed_away_setbacks,
+            "censored_incomplete_trials": censored_incomplete_trials["H6-05"],
             "presence_automation_warnings": post_warnings,
             "status": h6_05_status,
         },
@@ -1394,7 +1649,7 @@ def _compute_drop_forensics(
         bit12_samples, entry_temp_c=35.1, exit_temp_c=33.0, persist_sec=0.0, entry_gate_1048=True
     )
     bit12_persist_40s = evaluate_bit12_hysteresis(
-        bit12_samples, entry_temp_c=35.1, exit_temp_c=33.0, persist_sec=30.0, entry_gate_1048=True
+        bit12_samples, entry_temp_c=35.1, exit_temp_c=33.0, persist_sec=40.0, entry_gate_1048=True
     )
     days = sorted({str(r["day"]) for r in bit12_samples})
     by_day_eval = {
@@ -1409,10 +1664,12 @@ def _compute_drop_forensics(
     }
 
     # Earliest timestamp covered by whole-home transitions or primary window.
-    wh_min_candidates = [ts_list[0] for ts_list in dataset.whole_home_transitions.values() if ts_list]
-    scan_start_ts = min(wh_min_candidates) if wh_min_candidates else dataset.window_start_ts
-    # Align scan start cleanly if whole-home DB starts slightly inside the day.
-    scan_start_ts = min(scan_start_ts, dataset.window_start_ts)
+    if dataset.whole_home_start_ts is not None:
+        scan_start_ts = dataset.whole_home_start_ts
+    else:
+        wh_min_candidates = [ts_list[0] for ts_list in dataset.whole_home_transitions.values() if ts_list]
+        scan_start_ts = min(wh_min_candidates) if wh_min_candidates else dataset.window_start_ts
+        scan_start_ts = min(scan_start_ts, dataset.window_start_ts)
     base_intervals = subtract_intervals([(scan_start_ts, dataset.window_end_ts)], dataset.bad_intervals)
 
     p1095 = _valid_num_pts(dataset, ZONES_BY_ADDR[1095].temp_entity)
@@ -1464,27 +1721,38 @@ def _compute_drop_forensics(
             dataset.whole_home_transitions,
             base_intervals,
             dataset.hvac_internal_entities,
+            background_regime="all_clean_regimes",
         ),
         "1095_drops_trough_bg": scan_cooccurrence_fisher(
             [float(e["trough_ts"]) for e in drops_1095],
             dataset.whole_home_transitions,
             base_intervals,
             dataset.hvac_internal_entities,
+            background_regime="all_clean_regimes",
         ),
         "1117_drops_onset_bg": scan_cooccurrence_fisher(
             [float(e["onset_ts"]) for e in drops_1117],
             dataset.whole_home_transitions,
             base_intervals,
             dataset.hvac_internal_entities,
+            background_regime="all_clean_regimes",
         ),
         "1166_pulses_away_bg": scan_cooccurrence_fisher(
             [float(e["onset_ts"]) for e in pulses_1166],
             dataset.whole_home_transitions,
             away_1166_bg,
             dataset.hvac_internal_entities,
+            background_regime="away_regime_only",
         ),
     }
+    total_events = sum(int(sc["n_events"]) for sc in scans.values())
     total_sig = sum(int(sc["sig_non_hvac_count"]) for sc in scans.values())
+    if total_events == 0:
+        forensic_verdict = "NO_EVENTS"
+    elif total_sig > 0:
+        forensic_verdict = "COOCCURRENCE_DETECTED"
+    else:
+        forensic_verdict = "NO_EXTERNAL_TRIGGER"
 
     drop_masks: dict[int, list[tuple[float, float]]] = {
         1085: [],
@@ -1509,8 +1777,9 @@ def _compute_drop_forensics(
             "1166_away_pulses": pulses_1166,
         },
         "whole_home_cooccurrence_verdict": {
+            "total_events_scanned": total_events,
             "total_sig_non_hvac_fdr_count": total_sig,
-            "verdict": "COOCCURRENCE_DETECTED" if total_sig > 0 else "NO_EXTERNAL_TRIGGER",
+            "verdict": forensic_verdict,
             "scans": scans,
         },
     }

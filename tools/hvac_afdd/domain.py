@@ -504,6 +504,7 @@ class AcquiredDataset:
     hvac_internal_entities: frozenset[str]
     hvac_registry_entities: tuple[dict[str, Any], ...] = ()
     fc03: FC03Baseline | None = None
+    whole_home_start_ts: float | None = None
 
 
 @dataclass

@@ -7,6 +7,7 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
+from tools.hvac_afdd.acquire import validate_ssh_host
 from tools.hvac_afdd.engine import analyze_from_r2_live, analyze_from_sqlite, serialize_report
 
 
@@ -46,11 +47,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     if args.r2_live:
+        try:
+            ssh_host = validate_ssh_host(args.ssh_host)
+        except ValueError as exc:
+            parser.error(str(exc))
         hours = 48.0 if args.hours is None else args.hours
         report = analyze_from_r2_live(
             hours=hours,
             fc03_path=args.fc03,
-            ssh_host=args.ssh_host,
+            ssh_host=ssh_host,
         )
     else:
         report = analyze_from_sqlite(

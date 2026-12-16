@@ -1,4 +1,4 @@
-"""Behavior and fault-injection tests for the deterministic HVAC AFDD engine."""
+"""Behavior, independent-oracle, and fault-injection tests for the deterministic HVAC AFDD engine."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from typing import Iterable
+from unittest import mock
 
 from tools.hvac_afdd import (
     CST,
@@ -24,22 +25,119 @@ from tools.hvac_afdd import (
     FPTStatus,
     OperatingRegime,
     PEStatus,
+    acquire_from_r2_live,
     analyze_from_sqlite,
+    ashrae_pws_kpa,
     dew_point_c,
     evaluate_bit12_hysteresis,
     evaluate_r410a_residuals,
+    fit_rc_trajectory_ode,
     humidity_ratio_g_kg,
     per_cycle_prewhitened_ccf,
     r410a_psat_gauge_bar,
     scan_cooccurrence_fisher,
     serialize_report,
     summer_condensation_margin,
+    supercooled_dew_point_c,
+    validate_ssh_host,
 )
+from tools.hvac_afdd.__main__ import main as cli_main
 from tools.hvac_afdd.physics import (
     build_grid_segments,
+    detect_compressor_cycles,
     detect_hydronic_cycles,
     pooled_ccf,
 )
+
+# Literal canonical zone tuples independent of domain.py registry internals.
+# (addr, temp_eid, rh_eid, dew_eid, setpoint_eid, climate_eid, radiant_eid, home_c, away_c)
+_LITERAL_ZONES: tuple[tuple[int, str, str, str, str, str, str, float, float], ...] = (
+    (
+        1085,
+        "sensor.ke_ting_wen_du",
+        "sensor.ke_ting_shi_du",
+        "sensor.ke_ting_lu_dian",
+        "sensor.1085_zu_mu_biao_wen_du_1094",
+        "climate.ke_ting_heng_wen_qi",
+        "switch.ke_ting_fu_she",
+        24.0,
+        18.0,
+    ),
+    (
+        1095,
+        "sensor.zhu_wo_wen_du",
+        "sensor.zhu_wo_shi_du",
+        "sensor.zhu_wo_lu_dian",
+        "sensor.1095_zu_mu_biao_wen_du_1104",
+        "climate.zhu_wo_heng_wen_qi",
+        "switch.zhu_wo_fu_she",
+        25.0,
+        18.0,
+    ),
+    (
+        1105,
+        "sensor.ci_wo_wen_du",
+        "sensor.ci_wo_shi_du",
+        "sensor.ci_wo_lu_dian",
+        "sensor.1105_zu_mu_biao_wen_du_1113",
+        "climate.ci_wo_heng_wen_qi",
+        "switch.ci_wo_fu_she",
+        26.0,
+        18.0,
+    ),
+    (
+        1117,
+        "sensor.shu_fang_wen_du",
+        "sensor.shu_fang_shi_du",
+        "sensor.shu_fang_lu_dian",
+        "sensor.1117_zu_mu_biao_wen_du_1115",
+        "climate.shu_fang_heng_wen_qi",
+        "switch.shu_fang_fu_she",
+        25.0,
+        18.0,
+    ),
+)
+
+# Published Lemmon (2003) / NIST R410A bubble-point gauge pressures (bar = p_abs - 1.01325).
+_NIST_R410A_PL_GAUGE_TABLE: tuple[tuple[float, float], ...] = (
+    (-10.0, 4.7328),
+    (-5.0, 5.7924),
+    (-4.0, 6.0210),
+    (-3.0, 6.2553),
+    (-2.0, 6.4955),
+    (0.0, 6.9938),
+    (5.0, 8.3488),
+    (10.0, 9.8698),
+    (15.0, 11.5694),
+    (20.0, 13.4613),
+    (25.0, 15.5592),
+    (30.0, 17.8782),
+    (35.0, 20.4339),
+    (40.0, 23.2432),
+)
+_NIST_PL_MAP = dict(_NIST_R410A_PL_GAUGE_TABLE)
+
+# Published ASHRAE Handbook Fundamentals Ch. 1 SI Hyland-Wexler pws reference values (kPa).
+_ASHRAE_PWS_TABLE: tuple[tuple[float, float, bool], ...] = (
+    (-10.0, 0.25990, True),
+    (-2.0, 0.51772, True),
+    (0.0, 0.61121, True),
+    (20.0, 2.33880, True),
+    (25.0, 3.16922, True),
+)
+
+
+def _indep_magnus_w_g_kg(temp_c: float, rh_pct: float) -> float:
+    """Independent Magnus saturation approximation for synthetic fixture construction."""
+    pws_kpa = 0.61094 * math.exp((17.625 * temp_c) / (243.04 + temp_c))
+    pw = (rh_pct / 100.0) * pws_kpa
+    return 621.945 * pw / (101.325 - pw)
+
+
+def _indep_magnus_dp_c(temp_c: float, rh_pct: float) -> float:
+    """Independent Magnus dew-point formula for synthetic fixture construction."""
+    gamma = math.log(rh_pct / 100.0) + (17.625 * temp_c) / (243.04 + temp_c)
+    return (243.04 * gamma) / (17.625 - gamma)
 
 
 def _create_mini_recorder_db(
@@ -49,75 +147,77 @@ def _create_mini_recorder_db(
 ) -> None:
     """Create a realistic Home Assistant Recorder SQLite schema fixture."""
     conn = sqlite3.connect(db_path)
-    cur = conn.cursor()
-    cur.execute("CREATE TABLE states_meta (metadata_id INTEGER PRIMARY KEY, entity_id TEXT UNIQUE)")
-    cur.execute("CREATE TABLE state_attributes (attributes_id INTEGER PRIMARY KEY, shared_attrs TEXT)")
-    cur.execute(
-        "CREATE TABLE states (state_id INTEGER PRIMARY KEY, metadata_id INTEGER, state TEXT, "
-        "attributes_id INTEGER, last_changed_ts REAL, last_updated_ts REAL)"
-    )
-    cur.execute("CREATE TABLE event_types (event_type_id INTEGER PRIMARY KEY, event_type TEXT UNIQUE)")
-    cur.execute("CREATE TABLE event_data (data_id INTEGER PRIMARY KEY, shared_data TEXT)")
-    cur.execute(
-        "CREATE TABLE events (event_id INTEGER PRIMARY KEY, event_type_id INTEGER, "
-        "time_fired_ts REAL, data_id INTEGER)"
-    )
-
-    eid_map: dict[str, int] = {}
-    attr_map: dict[str, int] = {}
-    for eid, ts, st, attrs in states_spec:
-        if eid not in eid_map:
-            mid = len(eid_map) + 1
-            eid_map[eid] = mid
-            cur.execute("INSERT INTO states_meta VALUES (?, ?)", (mid, eid))
-        else:
-            mid = eid_map[eid]
-        aid: int | None = None
-        if attrs is not None:
-            js = json.dumps(attrs, sort_keys=True, ensure_ascii=False)
-            if js not in attr_map:
-                aid = len(attr_map) + 1
-                attr_map[js] = aid
-                cur.execute("INSERT INTO state_attributes VALUES (?, ?)", (aid, js))
-            else:
-                aid = attr_map[js]
+    try:
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE states_meta (metadata_id INTEGER PRIMARY KEY, entity_id TEXT UNIQUE)")
+        cur.execute("CREATE TABLE state_attributes (attributes_id INTEGER PRIMARY KEY, shared_attrs TEXT)")
         cur.execute(
-            "INSERT INTO states (metadata_id, state, attributes_id, last_changed_ts, last_updated_ts) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (mid, st, aid, ts, ts),
+            "CREATE TABLE states (state_id INTEGER PRIMARY KEY, metadata_id INTEGER, state TEXT, "
+            "attributes_id INTEGER, last_changed_ts REAL, last_updated_ts REAL)"
+        )
+        cur.execute("CREATE TABLE event_types (event_type_id INTEGER PRIMARY KEY, event_type TEXT UNIQUE)")
+        cur.execute("CREATE TABLE event_data (data_id INTEGER PRIMARY KEY, shared_data TEXT)")
+        cur.execute(
+            "CREATE TABLE events (event_id INTEGER PRIMARY KEY, event_type_id INTEGER, "
+            "time_fired_ts REAL, data_id INTEGER)"
         )
 
-    et_map: dict[str, int] = {}
-    ed_map: dict[str, int] = {}
-    for et, ts, data in events_spec:
-        if et not in et_map:
-            etid = len(et_map) + 1
-            et_map[et] = etid
-            cur.execute("INSERT INTO event_types VALUES (?, ?)", (etid, et))
-        else:
-            etid = et_map[et]
-        did: int | None = None
-        if data is not None:
-            js = json.dumps(data, sort_keys=True, ensure_ascii=False)
-            if js not in ed_map:
-                did = len(ed_map) + 1
-                ed_map[js] = did
-                cur.execute("INSERT INTO event_data VALUES (?, ?)", (did, js))
+        eid_map: dict[str, int] = {}
+        attr_map: dict[str, int] = {}
+        for eid, ts, st, attrs in states_spec:
+            if eid not in eid_map:
+                mid = len(eid_map) + 1
+                eid_map[eid] = mid
+                cur.execute("INSERT INTO states_meta VALUES (?, ?)", (mid, eid))
             else:
-                did = ed_map[js]
-        cur.execute(
-            "INSERT INTO events (event_type_id, time_fired_ts, data_id) VALUES (?, ?, ?)",
-            (etid, ts, did),
-        )
+                mid = eid_map[eid]
+            aid: int | None = None
+            if attrs is not None:
+                js = json.dumps(attrs, sort_keys=True, ensure_ascii=False)
+                if js not in attr_map:
+                    aid = len(attr_map) + 1
+                    attr_map[js] = aid
+                    cur.execute("INSERT INTO state_attributes VALUES (?, ?)", (aid, js))
+                else:
+                    aid = attr_map[js]
+            cur.execute(
+                "INSERT INTO states (metadata_id, state, attributes_id, last_changed_ts, last_updated_ts) "
+                "VALUES (?, ?, ?, ?, ?)",
+                (mid, st, aid, ts, ts),
+            )
 
-    cur.execute("CREATE INDEX ix_states_metadata_id_last_updated_ts ON states (metadata_id, last_updated_ts)")
-    cur.execute("CREATE INDEX ix_events_time_fired_ts ON events (time_fired_ts)")
-    conn.commit()
-    conn.close()
+        et_map: dict[str, int] = {}
+        ed_map: dict[str, int] = {}
+        for et, ts, data in events_spec:
+            if et not in et_map:
+                etid = len(et_map) + 1
+                et_map[et] = etid
+                cur.execute("INSERT INTO event_types VALUES (?, ?)", (etid, et))
+            else:
+                etid = et_map[et]
+            did: int | None = None
+            if data is not None:
+                js = json.dumps(data, sort_keys=True, ensure_ascii=False)
+                if js not in ed_map:
+                    did = len(ed_map) + 1
+                    ed_map[js] = did
+                    cur.execute("INSERT INTO event_data VALUES (?, ?)", (did, js))
+                else:
+                    did = ed_map[js]
+            cur.execute(
+                "INSERT INTO events (event_type_id, time_fired_ts, data_id) VALUES (?, ?, ?)",
+                (etid, ts, did),
+            )
+
+        cur.execute("CREATE INDEX ix_states_metadata_id_last_updated_ts ON states (metadata_id, last_updated_ts)")
+        cur.execute("CREATE INDEX ix_events_time_fired_ts ON events (time_fired_ts)")
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def _baseline_hvac_rows(t0: float, duration_min: int = 40) -> list[tuple[str, float, str, dict[str, object] | None]]:
-    """Generate clean continuous HVAC heating rows on a 10s cadence."""
+    """Generate clean continuous HVAC heating rows on a 10s cadence from independent physical tables."""
     rows: list[tuple[str, float, str, dict[str, object] | None]] = [
         ("sensor.hvac_lian_jie_zhuang_tai", t0, "connected", None),
         ("select.yun_xing_mo_shi", t0, "制热", None),
@@ -126,17 +226,16 @@ def _baseline_hvac_rows(t0: float, duration_min: int = 40) -> list[tuple[str, fl
         ("switch.chu_wei_fu_she", t0, "on", None),
         ("weather.yu_hua_tai", t0, "cloudy", {"temperature": 3.0, "pressure": 1020.0}),
     ]
-    for z in ZONES_BY_ADDR.values():
-        rows.append((z.radiant_switch_legacy, t0, "on", None))
-        rows.append((z.setpoint_entity, t0, str(z.home_target_c), None))
-        rows.append((z.climate_entity_legacy, t0, "heat", {"temperature": z.home_target_c}))
+    for _, _, _, _, sp_eid, cli_eid, rad_eid, home_c, _ in _LITERAL_ZONES:
+        rows.append((rad_eid, t0, "on", None))
+        rows.append((sp_eid, t0, str(home_c), None))
+        rows.append((cli_eid, t0, "heat", {"temperature": home_c}))
     for addr in range(1134, 1141):
         rows.append((f"sensor.tong_dao_yuan_zi_{addr}", t0, "1", None))
 
     steps = duration_min * 6
     for k in range(steps + 1):
         t = t0 + k * 10.0
-        # Alternating compressor ON (10m) / OFF (5m)
         comp_on = (k % 90) < 60
         s48 = 25 if comp_on else 0
         t29 = 35.6 if comp_on else 29.0
@@ -144,9 +243,9 @@ def _baseline_hvac_rows(t0: float, duration_min: int = 40) -> list[tuple[str, fl
         b0 = 1 if s48 == 0 else 0
         s50 = (b12 << 12) | b0
         t62 = -3.0 if comp_on else 5.0
-        p63 = round(r410a_psat_gauge_bar(t62), 1)
+        p63 = round(_NIST_PL_MAP[t62], 1)
         t64 = 40.0 if comp_on else 25.0
-        p65 = round(r410a_psat_gauge_bar(t64), 1)
+        p65 = round(_NIST_PL_MAP[t64], 1)
 
         rows.extend([
             ("sensor.ji_cun_qi_1048_dai_he_yan", t, str(s48), None),
@@ -162,53 +261,83 @@ def _baseline_hvac_rows(t0: float, duration_min: int = 40) -> list[tuple[str, fl
             ("sensor.gao_ce_bao_he_wen_du_1164", t, f"{t64:.1f}", None),
             ("sensor.gao_ce_biao_ya_1165", t, f"{p65:.1f}", None),
         ])
-        w_ref = humidity_ratio_g_kg(2.0, 75.0)
-        w_proc = humidity_ratio_g_kg(t29, 35.0)
-        assert w_ref is not None and w_proc is not None
+        w_ref = _indep_magnus_w_g_kg(2.0, 75.0)
+        w_proc = _indep_magnus_w_g_kg(t29, 35.0)
         rows.append(("sensor.can_kao_ce_han_shi_liang_1045", t, f"{w_ref:.2f}", None))
         rows.append(("sensor.chu_li_ce_han_shi_liang_1046", t, f"{w_proc:.2f}", None))
-        for z in ZONES_BY_ADDR.values():
+        for _, temp_eid, rh_eid, dew_eid, _, _, _, _, _ in _LITERAL_ZONES:
             zt = 23.0 + 0.002 * k
             zh = 45.0
-            zd = dew_point_c(zt, zh)
-            assert zd is not None
-            rows.append((z.temp_entity, t, f"{zt:.1f}", None))
-            rows.append((z.rh_entity, t, f"{zh:.1f}", None))
-            rows.append((z.dew_entity, t, f"{zd:.1f}", None))
+            zd = _indep_magnus_dp_c(zt, zh)
+            rows.append((temp_eid, t, f"{zt:.1f}", None))
+            rows.append((rh_eid, t, f"{zh:.1f}", None))
+            rows.append((dew_eid, t, f"{zd:.1f}", None))
     return rows
 
 
 class ThermodynamicReferenceTest(unittest.TestCase):
-    """Verify pure-stdlib Lemmon R410A, ASHRAE psychrometrics, and 15C condensation margin."""
+    """Verify Lemmon R410A, ASHRAE Ch. 1 §5 psychrometrics (frost vs supercooled dew), and 15C margin."""
 
-    def test_r410a_lemmon_pl_precision_and_quantization(self) -> None:
-        p_neg4 = r410a_psat_gauge_bar(-4.0, curve="pL")
-        p_40 = r410a_psat_gauge_bar(40.0, curve="pL")
-        self.assertAlmostEqual(p_neg4, 6.02, delta=0.1)
-        self.assertAlmostEqual(p_40, 23.22, delta=0.1)
+    def test_r410a_lemmon_pl_against_nist_table(self) -> None:
+        for temp_c, ref_gauge_bar in _NIST_R410A_PL_GAUGE_TABLE:
+            calc = r410a_psat_gauge_bar(temp_c, curve="pL")
+            self.assertAlmostEqual(calc, ref_gauge_bar, delta=0.05)
 
-    def test_ashrae_humidity_ratio_and_dew_point_inversion(self) -> None:
-        # Above-freezing indoor conditions: humidity ratio at (T, RH) equals saturated W at T_dp.
+    def test_ashrae_pws_humidity_ratio_frost_point_and_supercooled_dew_point(self) -> None:
+        # 1) Independent ASHRAE Hyland-Wexler saturation vapor pressure table check
+        for temp_c, ref_kpa, allow_ice in _ASHRAE_PWS_TABLE:
+            self.assertAlmostEqual(ashrae_pws_kpa(temp_c, allow_ice=allow_ice), ref_kpa, delta=0.001)
+
+        # 2) Above-freezing conditions: humidity ratio matches saturated W(T_dp, 100%)
         for temp_c, rh_pct in ((10.0, 60.0), (20.0, 45.0), (25.0, 50.0), (26.0, 55.0)):
             td = dew_point_c(temp_c, rh_pct)
             self.assertIsNotNone(td)
             assert td is not None
             w_air = humidity_ratio_g_kg(temp_c, rh_pct)
             w_sat_at_td = humidity_ratio_g_kg(td, 100.0)
-            self.assertIsNotNone(w_air)
-            self.assertIsNotNone(w_sat_at_td)
             assert w_air is not None and w_sat_at_td is not None
             self.assertLess(abs(w_air - w_sat_at_td), 0.005)
             td_back = dew_point_c(td, 100.0)
             assert td_back is not None
             self.assertLess(abs(td_back - td), 0.01)
 
-        # Sub-zero winter outdoor condition: verify dew/frost-point inversion accuracy (< 0.01 C).
-        td_sub = dew_point_c(-2.0, 80.0)
-        assert td_sub is not None
-        td_sub_back = dew_point_c(td_sub, 100.0)
-        assert td_sub_back is not None
-        self.assertLess(abs(td_sub_back - td_sub), 0.01)
+        # 3) P2-3 Audit Reference Points:
+        # 5C / 40% RH -> frost point over ice = -6.63723 C, W = 2.14957 g/kg; supercooled dew = -7.47754 C
+        td_5_40 = dew_point_c(5.0, 40.0)
+        w_5_40 = humidity_ratio_g_kg(5.0, 40.0)
+        sc_5_40 = supercooled_dew_point_c(5.0, 40.0)
+        assert td_5_40 is not None and w_5_40 is not None and sc_5_40 is not None
+        self.assertAlmostEqual(td_5_40, -6.63723, delta=0.01)
+        self.assertAlmostEqual(w_5_40, 2.14957, delta=0.01)
+        self.assertLess(abs(w_5_40 - (humidity_ratio_g_kg(td_5_40, 100.0) or 0.0)), 0.002)
+        self.assertAlmostEqual(sc_5_40, -7.47754, delta=0.01)
+
+        # -2C / 80% RH -> ASHRAE ice-basis RH gives -4.64363 C (W = 2.55268 g/kg);
+        # WMO liquid-basis RH over ice gives -4.41442 C (W = 2.60322 g/kg);
+        # explicit supercooled liquid dew point gives -4.98419 C.
+        td_ice = dew_point_c(-2.0, 80.0, rh_basis="ashrae_ice_below_zero")
+        w_ice = humidity_ratio_g_kg(-2.0, 80.0, rh_basis="ashrae_ice_below_zero")
+        td_wmo_frost = dew_point_c(-2.0, 80.0, rh_basis="wmo_liquid")
+        w_wmo = humidity_ratio_g_kg(-2.0, 80.0, rh_basis="wmo_liquid")
+        sc_neg2 = supercooled_dew_point_c(-2.0, 80.0)
+        assert all(v is not None for v in (td_ice, w_ice, td_wmo_frost, w_wmo, sc_neg2))
+        assert td_ice is not None and w_ice is not None and td_wmo_frost is not None and w_wmo is not None and sc_neg2 is not None
+        self.assertAlmostEqual(td_ice, -4.64363, delta=0.01)
+        self.assertAlmostEqual(w_ice, 2.55268, delta=0.01)
+        self.assertLess(abs(w_ice - (humidity_ratio_g_kg(td_ice, 100.0) or 0.0)), 0.002)
+        self.assertAlmostEqual(td_wmo_frost, -4.41442, delta=0.01)
+        self.assertAlmostEqual(w_wmo, 2.60322, delta=0.01)
+        self.assertLess(abs(w_wmo - (humidity_ratio_g_kg(td_wmo_frost, 100.0) or 0.0)), 0.002)
+        self.assertAlmostEqual(sc_neg2, -4.98419, delta=0.01)
+
+        # 4) 0C ice/liquid seam stability check
+        td_seam = dew_point_c(10.0, 49.8)
+        assert td_seam is not None
+        self.assertAlmostEqual(td_seam, 0.0, delta=0.1)
+        w_seam = humidity_ratio_g_kg(10.0, 49.8)
+        w_seam_sat = humidity_ratio_g_kg(td_seam, 100.0)
+        assert w_seam is not None and w_seam_sat is not None
+        self.assertLess(abs(w_seam - w_seam_sat), 0.002)
 
     def test_summer_15c_condensation_margin_classification(self) -> None:
         safe = summer_condensation_margin(25.0, 45.0, 15.0)
@@ -231,7 +360,6 @@ class LagDriftFaultInjectionTest(unittest.TestCase):
     def _run_lag_pair(self, lag_sec: int) -> tuple[dict[str, object], dict[str, object], dict[str, object]]:
         dt = 30.0
         t0 = 1_797_300_000.0
-        # 5 hours = 600 steps (10 cycles of 30m period)
         n_steps = 600
         lag_steps = int(round(lag_sec / dt))
         p57: list[tuple[float, float]] = []
@@ -239,12 +367,10 @@ class LagDriftFaultInjectionTest(unittest.TestCase):
         pdp: list[tuple[float, float]] = []
         for i in range(n_steps):
             t = t0 + i * dt
-            # Strong shared diurnal slow ramp (24 C total) + cyclic hydronic swing (30m period = 60 steps)
             ramp = 0.04 * i
             v57 = round(26.0 + ramp + 3.0 * math.sin(2.0 * math.pi * i / 60.0), 1)
             j = max(0, i - lag_steps)
             v60 = round(24.0 + 0.04 * j + 2.8 * math.sin(2.0 * math.pi * j / 60.0), 1)
-            # Decoupled signal sharing the same strong slow ramp, plus asynchronous oscillation
             vdp = round(8.0 + 0.04 * i + 2.0 * math.sin(2.0 * math.pi * i / 14.0 + 1.1), 1)
             p57.append((t, v57))
             p60.append((t, v60))
@@ -266,18 +392,47 @@ class LagDriftFaultInjectionTest(unittest.TestCase):
         self.assertEqual(drifted_ccf["lag_sec"]["median"], 330.0)
         self.assertGreaterEqual(float(drifted_ccf["peak_r"]["median"]), 0.7)
 
-        # Raw pooled Pearson shows strong spurious ramp correlation, while prewhitened stays < 0.2.
         self.assertGreater(abs(float(raw_neg["max_abs_r"])), 0.5)
         self.assertLess(abs(float(neg_ccf["r_at_lag0"]["median"])), 0.2)
         self.assertLess(float(neg_ccf["peak_r"]["median"]), 0.2)
 
 
+class CompressorCycleFilteringTest(unittest.TestCase):
+    """Verify minimum >=60s duration and no bridging across segment breaks."""
+
+    def test_interrupted_and_short_cycles_filtered_out(self) -> None:
+        dt = 10.0
+        t0 = 1_797_300_000.0
+        # Seg 1: clean 70s ON cycle (k=2..8 -> 7 ticks = 70s) and short 50s ON cycle (k=12..16 -> 50s)
+        s1_pts = []
+        for k in range(25):
+            on = (2 <= k <= 8) or (12 <= k <= 16)
+            s1_pts.append((t0 + k * dt, 25.0 if on else 0.0))
+        # Seg 2 & 3: a 70s ON period split across a segment break into 30s + 40s halves -> 0 valid cycles
+        t_b = t0 + 1000.0
+        s2_pts = [(t_b + k * dt, 25.0 if k >= 5 else 0.0) for k in range(8)]  # 5..7 = 30s ON at end of seg 2
+        t_c = t_b + 200.0
+        s3_pts = [(t_c + k * dt, 25.0 if k <= 3 else 0.0) for k in range(8)]  # 0..3 = 40s ON at start of seg 3
+
+        gs_clean = build_grid_segments([(t0, t0 + 240.0)], {"1048": s1_pts}, dt)
+        cycles_clean = detect_compressor_cycles(gs_clean, dt)
+        self.assertEqual(len(cycles_clean), 1)
+        self.assertGreaterEqual(cycles_clean[0][5], 60.0)
+
+        gs_split = build_grid_segments(
+            [(t_b, t_b + 70.0), (t_c, t_c + 70.0)],
+            {"1048": s2_pts + s3_pts},
+            dt,
+        )
+        self.assertEqual(detect_compressor_cycles(gs_split, dt), [])
+
+
 class RefrigerantProbeBiasTest(unittest.TestCase):
-    """Detect +3.0C probe bias on 1162 via R410A residual P95 > 0.1 bar vs clean control."""
+    """Detect +3.0C probe bias on 1162 against independent NIST R410A table values."""
 
     def test_probe_bias_positive_and_clean_negative_control(self) -> None:
-        clean_pairs = [(-4.0 + 0.2 * i, round(r410a_psat_gauge_bar(-4.0 + 0.2 * i), 1)) for i in range(40)]
-        biased_pairs = [(-4.0 + 0.2 * i + 3.0, round(r410a_psat_gauge_bar(-4.0 + 0.2 * i), 1)) for i in range(40)]
+        clean_pairs = [(t, round(p_g, 1)) for t, p_g in _NIST_R410A_PL_GAUGE_TABLE for _ in range(3)]
+        biased_pairs = [(t + 3.0, round(p_g, 1)) for t, p_g in _NIST_R410A_PL_GAUGE_TABLE for _ in range(3)]
 
         clean_res = evaluate_r410a_residuals(clean_pairs)
         biased_res = evaluate_r410a_residuals(biased_pairs)
@@ -291,20 +446,69 @@ class RefrigerantProbeBiasTest(unittest.TestCase):
         self.assertGreater(float(biased_res["abs_p95"]), 0.1)
 
 
+class ThermalRCDegradationOracleTest(unittest.TestCase):
+    """Verify 2-param RC Trajectory-ODE against independent exact exponential solution & unexcited empty input."""
+
+    def _simulate_exact_ode(
+        self,
+        *,
+        a_true: float,
+        b_true: float,
+        n_steps: int = 36,
+        dt_sec: float = 600.0,
+    ) -> list[dict[str, float]]:
+        dt_h = dt_sec / 3600.0
+        k_tot = a_true + b_true
+        t_room = 21.0
+        ivs: list[dict[str, float]] = []
+        for idx in range(n_steps):
+            t57 = 36.0 if idx < 18 else 29.0
+            tout = 2.0 + 1.5 * math.sin(idx / 5.0)
+            t_eq = (a_true * t57 + b_true * tout) / k_tot
+            t_next = t_eq + (t_room - t_eq) * math.exp(-k_tot * dt_h)
+            ivs.append({
+                "t0": idx * dt_sec,
+                "t1": (idx + 1) * dt_sec,
+                "tz0": t_room,
+                "tz1": t_next,
+                "t57": t57,
+                "tout": tout,
+                "tgt": 25.0,
+                "dt_h": dt_h,
+            })
+            t_room = t_next
+        return ivs
+
+    def test_rc_degradation_detection_and_unexcited_status(self) -> None:
+        empty_fit = fit_rc_trajectory_ode([])
+        self.assertEqual(empty_fit["status"], PEStatus.PE_UNEXCITED.value)
+        self.assertIsNone(empty_fit["a_h_inv"])
+        self.assertIsNone(empty_fit["b_h_inv"])
+        self.assertIsNone(empty_fit["eta"])
+        self.assertIsNone(empty_fit["t_eq_at_36_2_C"])
+        self.assertIsNone(empty_fit["train_traj_rmse_C"])
+
+        healthy = fit_rc_trajectory_ode([self._simulate_exact_ode(a_true=0.24, b_true=0.10)])
+        degraded = fit_rc_trajectory_ode([self._simulate_exact_ode(a_true=0.12, b_true=0.10)])
+        self.assertEqual(healthy["status"], PEStatus.EXCITED.value)
+        self.assertEqual(degraded["status"], PEStatus.EXCITED.value)
+        self.assertAlmostEqual(float(healthy["a_h_inv"]), 0.24, delta=0.015)
+        self.assertAlmostEqual(float(healthy["b_h_inv"]), 0.10, delta=0.015)
+        self.assertAlmostEqual(float(degraded["a_h_inv"]), 0.12, delta=0.015)
+        self.assertLess(float(degraded["a_h_inv"]), float(healthy["a_h_inv"]) * 0.65)
+        self.assertLess(float(degraded["eta"]), float(healthy["eta"]))
+
+
 class WholeHomeCooccurrenceForensicsTest(unittest.TestCase):
     """Verify event-level 10-min Fisher + BH FDR detects real triggers and suppresses bursty traps."""
 
     def test_synchronized_switch_detected_vs_independent_and_burst_trap(self) -> None:
         t0 = 1_797_200_000.0
-        bg_intervals = [(t0, t0 + 72.0 * 3600.0)]  # 72h -> ~432 10-min bins
-        # 6 synchronized drops spaced evenly across 72h
+        bg_intervals = [(t0, t0 + 72.0 * 3600.0)]
         drop_ts = [t0 + (6 + 10 * i) * 3600.0 for i in range(6)]
 
-        # Fault trigger: switch toggles 2m before every single drop, zero times otherwise
         trigger_ts = [t - 120.0 for t in drop_ts]
-        # Bursty decoy: emits 25 transitions clustered inside a single 10-min window of drop 0 + 1 unrelated bin
         burst_ts = [drop_ts[0] - 100.0 + 5.0 * k for k in range(25)] + [t0 + 1800.0]
-        # Unrelated noisy entities (400 entities with regular background flips)
         transitions: dict[str, list[float]] = {
             "switch.balcony_window": trigger_ts,
             "sensor.bursty_mi_home_trap": burst_ts,
@@ -313,50 +517,48 @@ class WholeHomeCooccurrenceForensicsTest(unittest.TestCase):
             transitions[f"sensor.bg_noise_{idx}"] = [t0 + (idx + 1) * 900.0, t0 + (idx + 1) * 1800.0]
 
         pos_scan = scan_cooccurrence_fisher(drop_ts, transitions, bg_intervals, frozenset())
+        self.assertEqual(pos_scan["status"], "TESTED")
         sig_eids = [item["entity_id"] for item in pos_scan["sig_non_hvac_fdr"]]
         self.assertIn("switch.balcony_window", sig_eids)
         self.assertNotIn("sensor.bursty_mi_home_trap", sig_eids)
 
-        # Clean paired negative control: independent drops + same bursty single-window trap
         transitions_clean = {k: v for k, v in transitions.items() if k != "switch.balcony_window"}
         neg_scan = scan_cooccurrence_fisher(drop_ts, transitions_clean, bg_intervals, frozenset())
+        self.assertEqual(neg_scan["status"], "TESTED")
         self.assertEqual(neg_scan["sig_non_hvac_count"], 0)
         self.assertEqual(neg_scan["sig_non_hvac_fdr"], [])
 
+        no_ev = scan_cooccurrence_fisher([], transitions, bg_intervals, frozenset())
+        self.assertEqual(no_ev["status"], "NO_EVENTS")
+
 
 class Bit12HysteresisStateMachineTest(unittest.TestCase):
-    """Verify causal bit12 latch entry/coast/exit and 12-16 low-peak zero false positives."""
+    """Verify causal bit12 latch entry/coast/exit, 40s vs 35s persistence, and 12-16 zero FP."""
 
     def test_state_machine_entry_coast_exit_and_segment_reset(self) -> None:
         sm = EngineStateMachine()
         sm.reset_for_segment(1)
-        # High temp without compressor active (1048=0) must NOT latch bit12.
         regime = sm.step(10.0, 35.8, 0.0)
         self.assertFalse(sm.bit12_virtual_latch)
         self.assertEqual(regime, OperatingRegime.OFF_AWAY_IDLE)
 
-        # Entry: T1029 >= 35.1 and 1048 > 0 latches ON.
         regime = sm.step(20.0, 35.1, 24.0, hydronic_1143=1.0)
         self.assertTrue(sm.bit12_virtual_latch)
         self.assertEqual(regime, OperatingRegime.HEATING_ACTIVE)
 
-        # Coast hold: 1048 drops to 0 while T1029 == 34.0 > 33.0 -> latch remains True!
         regime = sm.step(30.0, 34.0, 0.0, hydronic_1143=1.0)
         self.assertTrue(sm.bit12_virtual_latch)
         self.assertEqual(regime, OperatingRegime.HEATING_COAST)
 
-        # Exit: T1029 <= 33.0 clears latch even with 1048 == 0.
         sm.step(40.0, 33.0, 0.0, hydronic_1143=1.0)
         self.assertFalse(sm.bit12_virtual_latch)
 
-        # Segment break resets latched state cleanly.
         sm.step(50.0, 35.5, 30.0, hydronic_1143=1.0)
         self.assertTrue(sm.bit12_virtual_latch)
         sm.reset_for_segment(2)
         self.assertFalse(sm.bit12_virtual_latch)
 
     def test_dec16_low_peak_regime_zero_false_positives(self) -> None:
-        # Simulate 12-16 regime: compressor active (1048=30), high_sat=42.7C, but 1029 peaks at 34.9C.
         samples = [
             {"seg_idx": 1, "ts": 1000.0 + 10.0 * k, "day": "2026-12-16", "bit12": 0, "t1029": min(34.9, 28.0 + 0.3 * k), "s1048": 30.0}
             for k in range(40)
@@ -366,9 +568,33 @@ class Bit12HysteresisStateMachineTest(unittest.TestCase):
         self.assertEqual(res["event_fp"], 0)
         self.assertEqual(res["pred_events"], 0)
 
+    def test_end_to_end_bit12_40s_vs_35s_persistence(self) -> None:
+        t0 = float(math.ceil((H6_CUTOVER_TS + 60.0) / 10.0) * 10)
+        with tempfile.TemporaryDirectory() as tmp:
+            for pulse_sec, expected_events in ((35.0, 0), (40.0, 1)):
+                db = Path(tmp) / f"pulse_{int(pulse_sec)}.sqlite"
+                rows: list[tuple[str, float, str, dict[str, object] | None]] = [
+                    ("sensor.hvac_lian_jie_zhuang_tai", t0, "connected", None),
+                    ("select.yun_xing_mo_shi", t0, "制热", None),
+                    ("sensor.lian_dong_hou_xuan_yuan_zi_1143", t0, "1", None),
+                ]
+                for step in range(25):
+                    t = t0 + step * 10.0
+                    in_pulse = 20.0 <= (t - t0) <= (20.0 + pulse_sec)
+                    rows.append(("sensor.chu_li_ce_kong_qi_wen_du_1029", t, "35.5" if in_pulse else "30.0", None))
+                    rows.append(("sensor.ji_cun_qi_1048_dai_he_yan", t, "25" if in_pulse else "0", None))
+                    rows.append(("sensor.jie_duan_zi_1050", t, "1", None))
+                _create_mini_recorder_db(db, rows)
+                rep = analyze_from_sqlite(db)
+                self.assertEqual(
+                    rep["drop_forensics"]["bit12_classifier"]["persist_40s_entry_gated"]["pred_events"],
+                    expected_events,
+                    f"pulse_sec={pulse_sec}",
+                )
+
 
 class H6CutoverAndGuardrailsTest(unittest.TestCase):
-    """Verify 2026-12-15T13:24:42+08:00 H6 cutover, UNTESTED, dedup, and FAIL detection."""
+    """Verify H6 cutover, P1/P2 audit regressions (restart/stuck/duplicate/short/lock), and guardrails."""
 
     def _fpt_by_id(self, report: dict[str, object]) -> dict[str, dict[str, object]]:
         return {item["test_id"]: item for item in report["fpt_matrix"]}  # type: ignore[index]
@@ -379,8 +605,7 @@ class H6CutoverAndGuardrailsTest(unittest.TestCase):
             t_pre = H6_CUTOVER_TS - 3600.0
             t_post = H6_CUTOVER_TS + 120.0
 
-            rows = _baseline_hvac_rows(t_pre, duration_min=90)
-            # Replace pre-cutover climate/home_mode with pre away->home and post already-away blip + Apple recovery.
+            rows = _baseline_hvac_rows(t_pre, duration_min=100)
             rows = [r for r in rows if not (r[0] == "switch.zai_jia_mo_shi" or r[0].startswith("climate."))]
             rows.extend([
                 ("switch.zai_jia_mo_shi", t_pre, "on", None),
@@ -389,40 +614,29 @@ class H6CutoverAndGuardrailsTest(unittest.TestCase):
                 ("binary_sensor.kong_diao_shuang_yuan_wu_ren_que_ren", t_pre, "off", None),
                 ("number.zhi_re_gong_shui_she_ding_dian", t_pre, "36.0", None),
                 ("number.xin_feng_feng_su", t_pre, "75", None),
-                # Pre-cutover away transition (must belong to FPT-01 pre_h6_cutover, not H6-01)
                 ("switch.zai_jia_mo_shi", t_pre + 60.0, "off", None),
                 ("number.zhi_re_gong_shui_she_ding_dian", t_pre + 70.0, "32.0", None),
                 ("number.xin_feng_feng_su", t_pre + 70.0, "50", None),
                 ("input_boolean.quan_wu_you_ren", t_pre + 60.0, "off", None),
                 ("input_boolean.applejia_ting_you_ren", t_pre + 60.0, "off", None),
                 ("binary_sensor.kong_diao_shuang_yuan_wu_ren_que_ren", t_pre + 1260.0, "on", None),
-                # Post-cutover while already zai_jia_mo_shi==off: radar short blip turns dual_away off then re-arms 20m later
                 ("input_boolean.quan_wu_you_ren", t_post + 60.0, "on", None),
                 ("binary_sensor.kong_diao_shuang_yuan_wu_ren_que_ren", t_post + 60.0, "off", None),
                 ("input_boolean.quan_wu_you_ren", t_post + 180.0, "off", None),
                 ("binary_sensor.kong_diao_shuang_yuan_wu_ren_que_ren", t_post + 1380.0, "on", None),
-                # Post-cutover H6-03 Apple recovery at t_post + 1800
                 ("input_boolean.applejia_ting_you_ren", t_post + 1800.0, "on", None),
                 ("switch.zai_jia_mo_shi", t_post + 1801.0, "on", None),
                 ("number.zhi_re_gong_shui_she_ding_dian", t_post + 1801.0, "36.0", None),
                 ("number.xin_feng_feng_su", t_post + 1801.0, "75", None),
             ])
-            for z in ZONES_BY_ADDR.values():
-                rows.append((z.climate_entity_legacy, t_pre, "heat", {"temperature": z.home_target_c}))
-                rows.append((z.climate_entity_legacy, t_pre + 70.0, "heat", {"temperature": z.away_target_c}))
-                rows.append((z.climate_entity_legacy, t_post + 1801.0, "heat", {"temperature": z.home_target_c}))
+            for _, _, _, _, _, cli_eid, _, home_c, away_c in _LITERAL_ZONES:
+                rows.append((cli_eid, t_pre, "heat", {"temperature": home_c}))
+                rows.append((cli_eid, t_pre + 70.0, "heat", {"temperature": away_c}))
+                rows.append((cli_eid, t_post + 1801.0, "heat", {"temperature": home_c}))
 
             events = [
-                (
-                    "automation_triggered",
-                    t_post + 1800.0,
-                    {"entity_id": "automation.quan_wu_dao_jia_kong_diao_hui_fu"},
-                ),
-                (
-                    "script_started",
-                    t_post + 1800.5,
-                    {"entity_id": "script.hvac_apply_home_heating"},
-                ),
+                ("automation_triggered", t_post + 1800.0, {"entity_id": "automation.quan_wu_dao_jia_kong_diao_hui_fu"}),
+                ("script_started", t_post + 1800.5, {"entity_id": "script.hvac_apply_home_heating"}),
             ]
             _create_mini_recorder_db(db, rows, events)
             rep = analyze_from_sqlite(db)
@@ -447,7 +661,6 @@ class H6CutoverAndGuardrailsTest(unittest.TestCase):
                 ("binary_sensor.kong_diao_shuang_yuan_wu_ren_que_ren", t0, "off", None),
                 ("number.zhi_re_gong_shui_she_ding_dian", t0, "36.0", None),
                 ("number.xin_feng_feng_su", t0, "75", None),
-                # Dual away fires after 20m while zai_jia_mo_shi is ON, yet zai_jia_mo_shi FAILS to switch off!
                 ("binary_sensor.kong_diao_shuang_yuan_wu_ren_que_ren", t0 + 1200.0, "on", None),
             ])
             events = [
@@ -469,6 +682,200 @@ class H6CutoverAndGuardrailsTest(unittest.TestCase):
             self.assertEqual(fpt["H6-05"]["status"], FPTStatus.FAIL.value)
             self.assertEqual(len(fpt["H6-05"]["missed_away_setbacks"]), 1)
 
+    def test_h6_restart_and_stuck_dual_away_still_detect_missed_home_setbacks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t0 = H6_CUTOVER_TS + 3600.0
+            # Case A: HA restart near episode start + dual_away stays ON while zai_jia_mo_shi == ON
+            db_restart = Path(tmp) / "restart.sqlite"
+            rows_r = _baseline_hvac_rows(t0, duration_min=40) + [
+                ("switch.zai_jia_mo_shi", t0, "on", None),
+                ("input_boolean.applejia_ting_you_ren", t0, "off", None),
+                ("input_boolean.quan_wu_you_ren", t0, "off", None),
+                ("input_boolean.quan_wu_you_ren", t0 + 1.0, "on", None),
+                ("input_boolean.quan_wu_you_ren", t0 + 45.0, "off", None),
+                ("binary_sensor.kong_diao_shuang_yuan_wu_ren_que_ren", t0, "off", None),
+                ("binary_sensor.kong_diao_shuang_yuan_wu_ren_que_ren", t0 + 46.0, "on", None),
+            ]
+            events_r = [
+                ("homeassistant_stop", t0 + 10.0, None),
+                ("homeassistant_start", t0 + 45.0, None),
+            ]
+            _create_mini_recorder_db(db_restart, rows_r, events_r)
+            rep_r = analyze_from_sqlite(db_restart)
+            fpt_r = self._fpt_by_id(rep_r)
+            self.assertEqual(fpt_r["H6-01"]["status"], FPTStatus.FAIL.value)
+            self.assertEqual(fpt_r["H6-05"]["status"], FPTStatus.FAIL.value)
+            self.assertEqual(len(fpt_r["H6-05"]["missed_away_setbacks"]), 1)
+
+            # Case B: dual_away stuck ON from t0 while zai_jia_mo_shi == ON (no events)
+            db_stuck = Path(tmp) / "stuck.sqlite"
+            rows_s = _baseline_hvac_rows(t0, duration_min=40) + [
+                ("switch.zai_jia_mo_shi", t0, "on", None),
+                ("input_boolean.applejia_ting_you_ren", t0, "off", None),
+                ("input_boolean.quan_wu_you_ren", t0, "off", None),
+                ("binary_sensor.kong_diao_shuang_yuan_wu_ren_que_ren", t0, "on", None),
+            ]
+            _create_mini_recorder_db(db_stuck, rows_s)
+            rep_s = analyze_from_sqlite(db_stuck)
+            fpt_s = self._fpt_by_id(rep_s)
+            self.assertEqual(fpt_s["H6-01"]["status"], FPTStatus.FAIL.value)
+            self.assertEqual(fpt_s["H6-05"]["status"], FPTStatus.FAIL.value)
+            self.assertEqual(len(fpt_s["H6-05"]["missed_away_setbacks"]), 1)
+
+    def test_h6_already_away_duplicate_setback_execution_fails_dedup(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "duplicate.sqlite"
+            t0 = H6_CUTOVER_TS + 3600.0
+            rows = _baseline_hvac_rows(t0, duration_min=40) + [
+                ("switch.zai_jia_mo_shi", t0, "off", None),
+                ("input_boolean.applejia_ting_you_ren", t0, "off", None),
+                ("input_boolean.quan_wu_you_ren", t0, "off", None),
+                ("binary_sensor.kong_diao_shuang_yuan_wu_ren_que_ren", t0, "off", None),
+                ("binary_sensor.kong_diao_shuang_yuan_wu_ren_que_ren", t0 + 1200.0, "on", None),
+            ]
+            events = [
+                ("script_started", t0 + 1201.0, {"entity_id": "script.hvac_apply_away_setback"}),
+            ]
+            _create_mini_recorder_db(db, rows, events)
+            rep = analyze_from_sqlite(db)
+            fpt = self._fpt_by_id(rep)
+
+            self.assertEqual(fpt["H6-05"]["status"], FPTStatus.FAIL.value)
+            self.assertEqual(fpt["H6-05"]["already_away_dual_rearm_intercepted_count"], 0)
+            self.assertEqual(len(fpt["H6-05"]["already_away_duplicate_setbacks"]), 1)
+
+    def test_h6_deadline_censoring_short_window_and_unexcited_domains(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t0 = H6_CUTOVER_TS + 3600.0
+            # Short 20m window ending right at the 20m edge -> censored, NOT failed
+            db_short = Path(tmp) / "short.sqlite"
+            rows_sh = _baseline_hvac_rows(t0, duration_min=20) + [
+                ("switch.zai_jia_mo_shi", t0, "on", None),
+                ("input_boolean.applejia_ting_you_ren", t0, "off", None),
+                ("input_boolean.quan_wu_you_ren", t0, "off", None),
+                ("binary_sensor.kong_diao_shuang_yuan_wu_ren_que_ren", t0, "off", None),
+            ]
+            _create_mini_recorder_db(db_short, rows_sh)
+            rep = analyze_from_sqlite(db_short)
+            fpt = self._fpt_by_id(rep)
+            self.assertEqual(fpt["H6-01"]["status"], FPTStatus.UNTESTED.value)
+            self.assertEqual(fpt["H6-01"]["censored_incomplete_trials"], 1)
+            self.assertEqual(fpt["H6-05"]["status"], FPTStatus.UNTESTED.value)
+            self.assertEqual(fpt["H6-05"]["missed_away_setbacks"], [])
+
+            # Unexcited RC & NO_EVENTS forensics on short clean DB
+            self.assertEqual(rep["zone_gain"]["hydraulic_effectiveness_ranking"], [])
+            self.assertEqual(len(rep["zone_gain"]["unexcited_zones"]), 4)
+            for zdata in rep["zone_gain"]["zones"].values():
+                self.assertEqual(zdata["traj_ode_rc"]["status"], PEStatus.PE_UNEXCITED.value)
+                self.assertIsNone(zdata["traj_ode_rc"]["eta"])
+            verdict = rep["drop_forensics"]["whole_home_cooccurrence_verdict"]
+            self.assertEqual(verdict["verdict"], "NO_EVENTS")
+            for sc in verdict["scans"].values():
+                self.assertEqual(sc["status"], "NO_EVENTS")
+
+            # Also verify H6-03 & H6-05 rearm censoring 30s before window end
+            db_tail = Path(tmp) / "tail.sqlite"
+            rows_tail = _baseline_hvac_rows(t0, duration_min=30) + [
+                ("switch.zai_jia_mo_shi", t0, "off", None),
+                ("input_boolean.applejia_ting_you_ren", t0, "off", None),
+                ("input_boolean.quan_wu_you_ren", t0, "on", None),
+                ("input_boolean.quan_wu_you_ren", t0 + 570.0, "off", None),
+                ("binary_sensor.kong_diao_shuang_yuan_wu_ren_que_ren", t0, "off", None),
+                ("binary_sensor.kong_diao_shuang_yuan_wu_ren_que_ren", t0 + 1770.0, "on", None),
+                ("input_boolean.applejia_ting_you_ren", t0 + 1770.0, "on", None),
+            ]
+            _create_mini_recorder_db(db_tail, rows_tail)
+            fpt_tail = self._fpt_by_id(analyze_from_sqlite(db_tail))
+            self.assertEqual(fpt_tail["H6-03"]["status"], FPTStatus.UNTESTED.value)
+            self.assertEqual(fpt_tail["H6-03"]["censored_incomplete_trials"], 1)
+            self.assertEqual(fpt_tail["H6-05"]["status"], FPTStatus.UNTESTED.value)
+            self.assertEqual(fpt_tail["H6-05"]["already_away_dual_rearm_intercepted_count"], 0)
+            self.assertEqual(fpt_tail["H6-05"]["censored_incomplete_trials"], 1)
+
+    def test_h6_04_lock_fallback_causal_room_occupancy_and_missing_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t0 = H6_CUTOVER_TS + 3600.0
+            unlock_t = t0 + 300.0
+
+            def _unlock_rows() -> list[tuple[str, float, str, dict[str, object] | None]]:
+                return [
+                    ("switch.zai_jia_mo_shi", t0, "off", None),
+                    ("input_boolean.applejia_ting_you_ren", t0, "off", None),
+                    ("input_boolean.quan_wu_you_ren", t0, "off", None),
+                    ("binary_sensor.kong_diao_shuang_yuan_wu_ren_que_ren", t0, "off", None),
+                    ("number.zhi_re_gong_shui_she_ding_dian", t0, "32.0", None),
+                    ("number.xin_feng_feng_su", t0, "50", None),
+                    (
+                        "event.loock_cn_1034598629_t1_lock_opened_e_2_1",
+                        t0 + 60.0,
+                        datetime.datetime.fromtimestamp(t0 + 60.0, CST).isoformat(),
+                        {"event_type": "开锁", "操作方式": 1},
+                    ),
+                    (
+                        "event.loock_cn_1034598629_t1_lock_opened_e_2_1",
+                        unlock_t,
+                        datetime.datetime.fromtimestamp(unlock_t, CST).isoformat(),
+                        {"event_type": "开锁", "操作方式": 1},
+                    ),
+                ]
+
+            # 1) Missing room occupancy history + momentary quan_wu (10..200s) -> UNTESTED + insufficient_evidence_unlocks
+            db_missing = Path(tmp) / "lock_missing.sqlite"
+            rows_m = _baseline_hvac_rows(t0, duration_min=40) + _unlock_rows() + [
+                ("input_boolean.quan_wu_you_ren", unlock_t + 10.0, "on", None),
+                ("input_boolean.quan_wu_you_ren", unlock_t + 200.0, "off", None),
+            ]
+            _create_mini_recorder_db(db_missing, rows_m)
+            fpt_m = self._fpt_by_id(analyze_from_sqlite(db_missing))
+            self.assertEqual(fpt_m["H6-04"]["status"], FPTStatus.UNTESTED.value)
+            self.assertEqual(len(fpt_m["H6-04"]["insufficient_evidence_unlocks"]), 1)
+            self.assertEqual(fpt_m["H6-04"]["insufficient_evidence_unlocks"][0]["reason"], "missing_room_occupancy_history")
+
+            # 2) Momentary spike (<120s continuous quan_wu or only 1 room) with room sensors present -> UNTESTED
+            db_spike = Path(tmp) / "lock_spike.sqlite"
+            rows_sp = _baseline_hvac_rows(t0, duration_min=40) + _unlock_rows() + [
+                ("binary_sensor.xiaomi_cn_820720333_p1_occupancy_status_p_2_1", t0, "off", None),
+                ("binary_sensor.linp_cn_1009370131_hb01_occupancy_status_p_2_1", t0, "off", None),
+                ("binary_sensor.xiaomi_cn_820720333_p1_occupancy_status_p_2_1", unlock_t + 10.0, "on", None),
+                ("binary_sensor.linp_cn_1009370131_hb01_occupancy_status_p_2_1", unlock_t + 30.0, "on", None),
+                ("input_boolean.quan_wu_you_ren", unlock_t + 10.0, "on", None),
+                ("input_boolean.quan_wu_you_ren", unlock_t + 110.0, "off", None),
+            ]
+            _create_mini_recorder_db(db_spike, rows_sp)
+            fpt_sp = self._fpt_by_id(analyze_from_sqlite(db_spike))
+            self.assertEqual(fpt_sp["H6-04"]["status"], FPTStatus.UNTESTED.value)
+
+            # 3) Qualified 2 distinct rooms + >=120s continuous quan_wu WITHOUT fallback -> FAIL
+            db_miss_fb = Path(tmp) / "lock_miss_fb.sqlite"
+            rows_q = _baseline_hvac_rows(t0, duration_min=40) + _unlock_rows() + [
+                ("binary_sensor.xiaomi_cn_820720333_p1_occupancy_status_p_2_1", t0, "off", None),
+                ("binary_sensor.linp_cn_1009370131_hb01_occupancy_status_p_2_1", t0, "off", None),
+                ("binary_sensor.xiaomi_cn_820720333_p1_occupancy_status_p_2_1", unlock_t + 15.0, "on", None),
+                ("binary_sensor.linp_cn_1009370131_hb01_occupancy_status_p_2_1", unlock_t + 45.0, "on", None),
+                ("input_boolean.quan_wu_you_ren", unlock_t + 15.0, "on", None),
+            ]
+            _create_mini_recorder_db(db_miss_fb, rows_q)
+            fpt_mf = self._fpt_by_id(analyze_from_sqlite(db_miss_fb))
+            self.assertEqual(fpt_mf["H6-04"]["status"], FPTStatus.FAIL.value)
+
+            # 4) Qualified 2 distinct rooms + >=120s continuous quan_wu WITH fallback & home heating landing -> PASS
+            db_pass = Path(tmp) / "lock_pass.sqlite"
+            rows_p = list(rows_q) + [
+                ("switch.zai_jia_mo_shi", unlock_t + 140.0, "on", None),
+                ("number.zhi_re_gong_shui_she_ding_dian", unlock_t + 140.0, "36.0", None),
+                ("number.xin_feng_feng_su", unlock_t + 140.0, "75", None),
+            ]
+            for _, _, _, _, _, cli_eid, _, home_c, away_c in _LITERAL_ZONES:
+                rows_p.append((cli_eid, t0, "heat", {"temperature": away_c}))
+                rows_p.append((cli_eid, unlock_t + 140.0, "heat", {"temperature": home_c}))
+            events_p = [
+                ("automation_triggered", unlock_t + 138.0, {"entity_id": "automation.quan_wu_men_suo_dao_jia_cun_zai_dou_di"}),
+            ]
+            _create_mini_recorder_db(db_pass, rows_p, events_p)
+            fpt_p = self._fpt_by_id(analyze_from_sqlite(db_pass))
+            self.assertEqual(fpt_p["H6-04"]["status"], FPTStatus.PASS.value)
+
     def test_h6_all_branches_pass_when_valid_samples_present(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db = Path(tmp) / "h6_full_pass.sqlite"
@@ -476,18 +883,18 @@ class H6CutoverAndGuardrailsTest(unittest.TestCase):
             rows = _baseline_hvac_rows(t0, duration_min=130)
             rows = [r for r in rows if not r[0].startswith("climate.")]
             rows.extend([
-                # 1) H6-01: dual off for 20m at t0+1200 while zai_jia_mo_shi=on -> clean setback
                 ("switch.zai_jia_mo_shi", t0, "on", None),
                 ("input_boolean.quan_wu_you_ren", t0, "off", None),
                 ("input_boolean.applejia_ting_you_ren", t0, "off", None),
                 ("binary_sensor.kong_diao_shuang_yuan_wu_ren_que_ren", t0, "off", None),
+                ("binary_sensor.xiaomi_cn_820720333_p1_occupancy_status_p_2_1", t0, "off", None),
+                ("binary_sensor.linp_cn_1009370131_hb01_occupancy_status_p_2_1", t0, "off", None),
                 ("number.zhi_re_gong_shui_she_ding_dian", t0, "36.0", None),
                 ("number.xin_feng_feng_su", t0, "75", None),
                 ("binary_sensor.kong_diao_shuang_yuan_wu_ren_que_ren", t0 + 1200.0, "on", None),
                 ("switch.zai_jia_mo_shi", t0 + 1202.0, "off", None),
                 ("number.zhi_re_gong_shui_she_ding_dian", t0 + 1202.0, "32.0", None),
                 ("number.xin_feng_feng_su", t0 + 1202.0, "50", None),
-                # 2) H6-04: away fresh exterior unlock at t0+1500 -> lock fallback recovers at t0+1680
                 (
                     "event.loock_cn_1034598629_t1_lock_opened_e_2_1",
                     t0 + 1400.0,
@@ -500,30 +907,29 @@ class H6CutoverAndGuardrailsTest(unittest.TestCase):
                     datetime.datetime.fromtimestamp(t0 + 1500.0, CST).isoformat(),
                     {"event_type": "开锁", "操作方式": 2},
                 ),
+                ("binary_sensor.xiaomi_cn_820720333_p1_occupancy_status_p_2_1", t0 + 1515.0, "on", None),
+                ("binary_sensor.linp_cn_1009370131_hb01_occupancy_status_p_2_1", t0 + 1545.0, "on", None),
                 ("input_boolean.quan_wu_you_ren", t0 + 1520.0, "on", None),
                 ("switch.zai_jia_mo_shi", t0 + 1680.0, "on", None),
                 ("number.zhi_re_gong_shui_she_ding_dian", t0 + 1680.0, "36.0", None),
                 ("number.xin_feng_feng_su", t0 + 1680.0, "75", None),
-                # 3) H6-02: 30m guard block -> both off at t0+2400 (20m edge at t0+3600 vs guard until t0+3480?
-                # Trigger home_heating at t0+2000 so guard lasts until t0+3800; 20m edge at t0+3500 catches up at t0+3800!)
                 ("input_boolean.quan_wu_you_ren", t0 + 2300.0, "off", None),
                 ("binary_sensor.kong_diao_shuang_yuan_wu_ren_que_ren", t0 + 2300.0, "off", None),
                 ("binary_sensor.kong_diao_shuang_yuan_wu_ren_que_ren", t0 + 3500.0, "on", None),
                 ("switch.zai_jia_mo_shi", t0 + 3802.0, "off", None),
                 ("number.zhi_re_gong_shui_she_ding_dian", t0 + 3802.0, "32.0", None),
                 ("number.xin_feng_feng_su", t0 + 3802.0, "50", None),
-                # 4) H6-03: Apple recovery at t0+4200
                 ("input_boolean.applejia_ting_you_ren", t0 + 4200.0, "on", None),
                 ("switch.zai_jia_mo_shi", t0 + 4201.0, "on", None),
                 ("number.zhi_re_gong_shui_she_ding_dian", t0 + 4201.0, "36.0", None),
                 ("number.xin_feng_feng_su", t0 + 4201.0, "75", None),
             ])
-            for z in ZONES_BY_ADDR.values():
-                rows.append((z.climate_entity_legacy, t0, "heat", {"temperature": z.home_target_c}))
-                rows.append((z.climate_entity_legacy, t0 + 1202.0, "heat", {"temperature": z.away_target_c}))
-                rows.append((z.climate_entity_legacy, t0 + 1680.0, "heat", {"temperature": z.home_target_c}))
-                rows.append((z.climate_entity_legacy, t0 + 3802.0, "heat", {"temperature": z.away_target_c}))
-                rows.append((z.climate_entity_legacy, t0 + 4201.0, "heat", {"temperature": z.home_target_c}))
+            for _, _, _, _, _, cli_eid, _, home_c, away_c in _LITERAL_ZONES:
+                rows.append((cli_eid, t0, "heat", {"temperature": home_c}))
+                rows.append((cli_eid, t0 + 1202.0, "heat", {"temperature": away_c}))
+                rows.append((cli_eid, t0 + 1680.0, "heat", {"temperature": home_c}))
+                rows.append((cli_eid, t0 + 3802.0, "heat", {"temperature": away_c}))
+                rows.append((cli_eid, t0 + 4201.0, "heat", {"temperature": home_c}))
 
             events = [
                 ("automation_triggered", t0 + 1678.0, {"entity_id": "automation.quan_wu_men_suo_dao_jia_cun_zai_dou_di"}),
@@ -537,6 +943,158 @@ class H6CutoverAndGuardrailsTest(unittest.TestCase):
 
             for h6_id in ("H6-01", "H6-02", "H6-03", "H6-04", "H6-05"):
                 self.assertEqual(fpt[h6_id]["status"], FPTStatus.PASS.value, f"{h6_id} details: {fpt[h6_id]}")
+
+
+class OfflineHoursClippingAndFOPDTTest(unittest.TestCase):
+    """Verify P2-5 offline --hours whole-home clipping and P2-6 FOPDT continuous coverage gating."""
+
+    def test_offline_hours_clips_whole_home_fisher_background(self) -> None:
+        t0 = 1_797_200_000.0
+        rows = _baseline_hvac_rows(t0, duration_min=600)  # 10 hours
+        # Inject early-only non-HVAC toggles strictly in hours 0..2, plus persistent bg toggles across 0..10h
+        rows = [r for r in rows if r[0] != "sensor.zhu_wo_wen_du"]
+        for k in range(600 * 6 + 1):
+            t = t0 + k * 10.0
+            base = 23.0
+            # Two temperature drops on 1095 in hour 8 and hour 9
+            if 2880 <= k <= 2910:
+                base -= 2.2 * (k - 2880) / 30.0
+            elif 2910 < k <= 2940:
+                base -= 2.2 * (1.0 - (k - 2910) / 30.0)
+            elif 3240 <= k <= 3270:
+                base -= 2.2 * (k - 3240) / 30.0
+            elif 3270 < k <= 3300:
+                base -= 2.2 * (1.0 - (k - 3270) / 30.0)
+            rows.append(("sensor.zhu_wo_wen_du", t, f"{base:.2f}", None))
+
+        for m in range(6):
+            rows.append(("switch.early_only_noise", t0 + m * 600.0, "on" if m % 2 == 0 else "off", None))
+        for h in range(40):
+            rows.append(("switch.persistent_bg", t0 + h * 900.0, "on" if h % 2 == 0 else "off", None))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Path(tmp) / "clip.sqlite"
+            _create_mini_recorder_db(db, rows)
+            rep_full = analyze_from_sqlite(db)
+            rep_4h = analyze_from_sqlite(db, hours=4.0)
+            rep_wh_4h = analyze_from_sqlite(db, whole_home_db_path=db, hours=4.0)
+
+            sc_full = rep_full["drop_forensics"]["whole_home_cooccurrence_verdict"]["scans"]["1095_drops_onset_bg"]
+            sc_4h = rep_4h["drop_forensics"]["whole_home_cooccurrence_verdict"]["scans"]["1095_drops_onset_bg"]
+            sc_wh_4h = rep_wh_4h["drop_forensics"]["whole_home_cooccurrence_verdict"]["scans"]["1095_drops_onset_bg"]
+            self.assertGreater(sc_full["bg_minutes"], 500.0)
+            self.assertLessEqual(sc_4h["bg_minutes"], 240.0)
+            self.assertLessEqual(sc_wh_4h["bg_minutes"], 240.0)
+            self.assertGreater(sc_full["n_entities_tested_ge2"], sc_4h["n_entities_tested_ge2"])
+            self.assertEqual(sc_4h["n_entities_tested_ge2"], sc_wh_4h["n_entities_tested_ge2"])
+
+    def test_fopdt_rejects_short_and_gapped_windows_and_accepts_continuous(self) -> None:
+        dt = 10.0
+
+        def _fopdt_db(db_path: Path, mode: str) -> None:
+            t0 = 1_797_300_000.0
+            dur_min = 17 if mode == "short" else 52
+            steps = dur_min * 6
+            step_k = 12  # t_step = t0 + 120s
+            theta_steps = 2  # 20s
+            tau_sec = 180.0
+            k_gain = 0.8
+            offset_c = 4.0
+            y = offset_c + k_gain * 26.0
+            u_hist: list[float] = []
+            rows: list[tuple[str, float, str, dict[str, object] | None]] = [
+                ("sensor.hvac_lian_jie_zhuang_tai", t0, "connected", None),
+                ("select.yun_xing_mo_shi", t0, "制热", None),
+                ("sensor.lian_dong_hou_xuan_yuan_zi_1143", t0, "0", None),
+                ("switch.jia_shi_gong_neng", t0, "off", None),
+                ("switch.chu_wei_fu_she", t0, "on", None),
+                ("sensor.shi_wai_wen_du", t0, "2.0", None),
+            ]
+            for _, temp_eid, rh_eid, dew_eid, sp_eid, cli_eid, rad_eid, home_c, _ in _LITERAL_ZONES:
+                rows.extend([
+                    (rad_eid, t0, "on", None),
+                    (sp_eid, t0, str(home_c), None),
+                    (cli_eid, t0, "heat", {"temperature": home_c}),
+                    (temp_eid, t0, "23.0", None),
+                    (rh_eid, t0, "45.0", None),
+                    (dew_eid, t0, "10.3", None),
+                ])
+
+            for k in range(steps + 1):
+                t = t0 + k * dt
+                if k == step_k:
+                    rows.append(("sensor.lian_dong_hou_xuan_yuan_zi_1143", t, "1", None))
+                u = 36.0 if k >= step_k + 36 else 26.0
+                u_hist.append(u)
+                u_del = u_hist[max(0, k - theta_steps)]
+                y_target = offset_c + k_gain * u_del
+                y = y_target + (y - y_target) * math.exp(-dt / tau_sec)
+                rows.extend([
+                    ("sensor.ji_cun_qi_1048_dai_he_yan", t, "25", None),
+                    ("sensor.jie_duan_zi_1050", t, "1", None),
+                    ("sensor.chu_li_ce_kong_qi_wen_du_1029", t, "35.5", None),
+                    ("sensor.di_ce_bao_he_wen_du_1162", t, "-3.0", None),
+                    ("sensor.di_ce_biao_ya_1163", t, "6.3", None),
+                    ("sensor.gao_ce_bao_he_wen_du_1164", t, "40.0", None),
+                    ("sensor.gao_ce_biao_ya_1165", t, "23.2", None),
+                    ("sensor.man_bian_wen_du_hou_xuan_1057", t, f"{u:.2f}", None),
+                ])
+                if mode == "gap" and (step_k + 60) <= k <= (step_k + 80):
+                    rows.append(("sensor.man_bian_wen_du_hou_xuan_1060", t, "unavailable", None))
+                else:
+                    rows.append(("sensor.man_bian_wen_du_hou_xuan_1060", t, f"{y:.2f}", None))
+            _create_mini_recorder_db(db_path, rows)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            db_short = tmp_dir / "fopdt_short.sqlite"
+            db_gap = tmp_dir / "fopdt_gap.sqlite"
+            db_ok = tmp_dir / "fopdt_ok.sqlite"
+            _fopdt_db(db_short, "short")
+            _fopdt_db(db_gap, "gap")
+            _fopdt_db(db_ok, "ok")
+
+            f_short = analyze_from_sqlite(db_short)["lags"]["fopdt_1143_post_mixing"]
+            self.assertEqual(f_short["status"], PEStatus.PE_UNEXCITED.value)
+            self.assertEqual(f_short["skipped_windows"][0]["reason"], "insufficient_duration")
+
+            f_gap = analyze_from_sqlite(db_gap)["lags"]["fopdt_1143_post_mixing"]
+            self.assertEqual(f_gap["status"], PEStatus.PE_UNEXCITED.value)
+            self.assertEqual(f_gap["skipped_windows"][0]["reason"], "gap_detected")
+            self.assertGreater(f_gap["skipped_windows"][0]["n_missing_pairs"], 0)
+            self.assertFalse(f_gap["skipped_windows"][0]["contiguous"])
+
+            f_ok = analyze_from_sqlite(db_ok)["lags"]["fopdt_1143_post_mixing"]
+            self.assertEqual(f_ok["status"], "EXCITED")
+            self.assertEqual(f_ok["skipped_windows"], [])
+            step_entry = next(iter(f_ok["per_step"].values()))
+            self.assertTrue(step_entry["contiguous"])
+            self.assertEqual(step_entry["n_missing_pairs"], 0)
+            self.assertGreaterEqual(step_entry["actual_duration_sec"], 2500.0)
+
+
+class SSHHostValidationTest(unittest.TestCase):
+    """Verify P1-4 SSH destination allowlist & CLI/API rejection prior to subprocess invocation."""
+
+    def test_ssh_host_allowlist_and_rejection_without_spawning(self) -> None:
+        for ok_host in ("r2", "prajna@r2", "user.name@192.168.2.10", "hvac-host_01"):
+            self.assertEqual(validate_ssh_host(ok_host), ok_host)
+
+        bad_hosts = ("-oProxyCommand=id", "-v", "", "-u@r2", "r2;id", "r2 host", "r2\nid", "a@b@c")
+        for bad in bad_hosts:
+            with self.assertRaises(ValueError, msg=f"Should reject {bad!r}"):
+                validate_ssh_host(bad)
+
+        with mock.patch("tools.hvac_afdd.acquire.subprocess.run") as mock_run:
+            with self.assertRaises(ValueError):
+                acquire_from_r2_live(ssh_host="-oProxyCommand=id")
+            mock_run.assert_not_called()
+
+            with mock.patch("sys.stderr"):
+                with self.assertRaises(SystemExit) as ctx:
+                    cli_main(["--r2-live", "--ssh-host", "-oProxyCommand=id"])
+            self.assertEqual(ctx.exception.code, 2)
+            mock_run.assert_not_called()
 
 
 class PersistenceOfExcitationTest(unittest.TestCase):
@@ -568,7 +1126,6 @@ class EndToEndDeterminismTest(unittest.TestCase):
     """Verify end-to-end CLI/API determinism, canonical zone registry, FC03 audit, and probe bias."""
 
     def test_end_to_end_determinism_canonical_registry_and_fc03_diff(self) -> None:
-        # Canonical physical room vs legacy slug fix checks
         self.assertEqual(ZONES_BY_ADDR[1085].physical_room_cn, "次卧")
         self.assertEqual(ZONES_BY_ADDR[1085].climate_entity_legacy, "climate.ke_ting_heng_wen_qi")
         self.assertEqual(ZONES_BY_ADDR[1095].physical_room_cn, "客厅")
@@ -587,13 +1144,13 @@ class EndToEndDeterminismTest(unittest.TestCase):
             rows = _baseline_hvac_rows(t0, duration_min=20)
             _create_mini_recorder_db(db, rows)
 
-            # Minimal 2-frame FC03 covering 1024..1175 with dynamic 1155/1156 and 1161
             addrs = list(range(1024, 1176))
             with fc03.open("w", encoding="utf-8", newline="") as f:
                 w = csv.writer(f)
                 w.writerow(["segment", "time_Asia_Shanghai", *[str(a) for a in addrs]])
                 frame1 = [0] * len(addrs)
                 frame2 = [0] * len(addrs)
+                frame1[1154 - 1024], frame2[1154 - 1024] = 0, 5  # unexpected unread dynamic address
                 frame1[1155 - 1024], frame2[1155 - 1024] = 12, 126
                 frame1[1156 - 1024], frame2[1156 - 1024] = 68, 87
                 frame1[1161 - 1024], frame2[1161 - 1024] = 317, 698
@@ -623,12 +1180,14 @@ class EndToEndDeterminismTest(unittest.TestCase):
             ):
                 self.assertIn(domain, rep1)
 
-            unread_addrs = [item["address"] for item in rep1["fc03_diff"]["unread_dynamic_registers"]]
-            self.assertEqual(unread_addrs, [1155, 1156])
+            unread_by_addr = {item["address"]: item for item in rep1["fc03_diff"]["unread_dynamic_registers"]}
+            self.assertEqual(sorted(unread_by_addr.keys()), [1154, 1155, 1156])
+            self.assertFalse(unread_by_addr[1154]["expected_audit"])
+            self.assertTrue(unread_by_addr[1155]["expected_audit"])
+            self.assertTrue(unread_by_addr[1156]["expected_audit"])
 
-            # Also check CLI subprocess output matches identically and leaves source files untouched.
             cli1 = subprocess.run(
-                [sys.executable, "-m", "tools.hvac_afdd", "--db", str(db), "--fc03", str(fc03), "--compact"],
+                [sys.executable, "-B", "-m", "tools.hvac_afdd", "--db", str(db), "--fc03", str(fc03), "--compact"],
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
@@ -638,7 +1197,6 @@ class EndToEndDeterminismTest(unittest.TestCase):
             self.assertEqual(hashlib.sha256(fc03.read_bytes()).hexdigest(), fc03_sha_before)
             self.assertEqual(hashlib.sha256(db.read_bytes()).hexdigest(), db_sha_before)
 
-            # Inject +3.0 C bias on 1162 into a second SQLite copy -> end-to-end R410A FAIL.
             biased_rows = [
                 (eid, ts, f"{float(st) + 3.0:.1f}" if eid == "sensor.di_ce_bao_he_wen_du_1162" else st, attrs)
                 for eid, ts, st, attrs in rows

@@ -6,6 +6,7 @@ import csv
 import datetime
 import gzip
 import json
+import re
 import sqlite3
 import subprocess
 from pathlib import Path
@@ -18,6 +19,7 @@ from tools.hvac_afdd.domain import (
     DISABLED_BY_INTEGRATION_REGISTERS,
     H6_AUTOMATION_ENTITIES,
     KNOWN_HVAC_INTERNAL_ENTITIES,
+    OCCUPANCY_SENSOR_ROOMS,
     ZONES,
     AcquiredDataset,
     ContinuousSegment,
@@ -52,9 +54,19 @@ _PRE_WINDOW_CARRY_ENTITIES: tuple[str, ...] = (
     CORE_ENTITIES["dual_away_confirmed"],
     CORE_ENTITIES["lock_opened_event"],
     CORE_ENTITIES["weather_fallback"],
+    *OCCUPANCY_SENSOR_ROOMS.keys(),
     *(z.climate_entity_legacy for z in ZONES),
     *(z.setpoint_entity for z in ZONES),
 )
+
+_SSH_HOST_RE = re.compile(r"\A(?:[A-Za-z0-9][A-Za-z0-9_.-]*@)?[A-Za-z0-9][A-Za-z0-9._-]*\Z")
+
+
+def validate_ssh_host(ssh_host: str) -> str:
+    """Validate SSH destination strictly against option injection, whitespace, and control chars."""
+    if not isinstance(ssh_host, str) or not _SSH_HOST_RE.match(ssh_host):
+        raise ValueError(f"Invalid SSH host destination: {ssh_host!r}")
+    return ssh_host
 
 _CORE_CONTINUITY_ENTITIES: tuple[str, ...] = (
     CORE_ENTITIES["proc_air_temp_1029"],
@@ -491,6 +503,7 @@ def _assemble_dataset(
     whole_home_transitions: dict[str, tuple[float, ...]],
     hvac_registry: tuple[dict[str, Any], ...],
     fc03: FC03Baseline | None,
+    whole_home_start_ts: float | None = None,
 ) -> AcquiredDataset:
     hvac_enabled = {
         str(item["entity_id"])
@@ -524,6 +537,7 @@ def _assemble_dataset(
         hvac_internal_entities=_resolve_hvac_internal_set(hvac_registry),
         hvac_registry_entities=hvac_registry,
         fc03=fc03,
+        whole_home_start_ts=whole_home_start_ts,
     )
 
 
@@ -639,27 +653,34 @@ def acquire_from_sqlite(
                     raw_event_data[str(did)] = str(sd)
 
         if whole_home_db_path is None:
-            wh_transitions = _extract_transitions_from_sqlite(conn, min(window_start_ts_f, db_min_ts), window_end_ts)
+            wh_start = window_start_ts_f if hours is not None else min(window_start_ts_f, db_min_ts)
+            wh_transitions = _extract_transitions_from_sqlite(conn, wh_start, window_end_ts)
+            whole_home_start_ts: float = wh_start
         else:
             wh_transitions = {}
+            whole_home_start_ts = window_start_ts_f
     finally:
         conn.close()
 
     if whole_home_db_path is not None:
         wh_conn = open_sqlite_readonly(Path(whole_home_db_path))
         try:
-            wh_min_row = wh_conn.execute(
-                "SELECT MIN(last_updated_ts) FROM "
-                + (
-                    "states_3d"
-                    if wh_conn.execute(
-                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='states_3d'"
-                    ).fetchone()
-                    else "states"
-                )
-            ).fetchone()
-            wh_start = float(wh_min_row[0]) if wh_min_row and wh_min_row[0] is not None else window_start_ts_f
+            if hours is not None:
+                wh_start = window_start_ts_f
+            else:
+                wh_min_row = wh_conn.execute(
+                    "SELECT MIN(last_updated_ts) FROM "
+                    + (
+                        "states_3d"
+                        if wh_conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='states_3d'"
+                        ).fetchone()
+                        else "states"
+                    )
+                ).fetchone()
+                wh_start = float(wh_min_row[0]) if wh_min_row and wh_min_row[0] is not None else window_start_ts_f
             wh_transitions = _extract_transitions_from_sqlite(wh_conn, wh_start, window_end_ts)
+            whole_home_start_ts = wh_start
         finally:
             wh_conn.close()
 
@@ -685,6 +706,7 @@ def acquire_from_sqlite(
         whole_home_transitions=wh_transitions,
         hvac_registry=hvac_registry,
         fc03=fc03,
+        whole_home_start_ts=whole_home_start_ts,
     )
 
 
@@ -694,7 +716,8 @@ def acquire_from_r2_live(
     fc03_path: Path | str | None = None,
     ssh_host: str = "r2",
 ) -> AcquiredDataset:
-    """Acquire read-only WAL snapshot from R2 via `ssh r2 python3 -` with zero R2 disk writes."""
+    """Acquire read-only WAL snapshot from R2 via `ssh r2 python3 -B` with zero R2 disk writes."""
+    host = validate_ssh_host(ssh_host)
     if hours <= 0.0:
         raise ValueError(f"hours must be positive, got {hours}")
     fc03 = parse_fc03_csv(Path(fc03_path)) if fc03_path is not None else None
@@ -706,13 +729,13 @@ def acquire_from_r2_live(
         "event_types": list(_TARGET_EVENT_TYPES),
     }
     remote_cmd = (
-        "python3 -c 'import json,sys; "
+        "python3 -B -c 'import json,sys; "
         "src=sys.stdin.readline(); "
         "exec(compile(json.loads(src), \"<r2_ro>\", \"exec\"))'"
     )
     stdin_payload = (json.dumps(_R2_LIVE_SCRIPT) + "\n" + json.dumps(params)).encode("utf-8")
     proc = subprocess.run(
-        ["ssh", ssh_host, remote_cmd],
+        ["ssh", "-o", "BatchMode=yes", "--", host, remote_cmd],
         input=stdin_payload,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -737,7 +760,7 @@ def acquire_from_r2_live(
     }
     hvac_registry = tuple(data.get("hvac_registry", []))
     return _assemble_dataset(
-        source=f"r2_live:{ssh_host}:{hours:g}h",
+        source=f"r2_live:{host}:{hours:g}h",
         window_start_ts=float(data["window_start_ts"]),
         window_end_ts=float(data["window_end_ts"]),
         series=series,
@@ -745,4 +768,5 @@ def acquire_from_r2_live(
         whole_home_transitions=wh_transitions,
         hvac_registry=hvac_registry,
         fc03=fc03,
+        whole_home_start_ts=float(data["window_start_ts"]),
     )
