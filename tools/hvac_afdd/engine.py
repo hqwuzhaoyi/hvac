@@ -1,0 +1,1601 @@
+"""Deterministic 8-domain HVAC MBCx/AFDD diagnostic engine and CLI orchestration."""
+
+from __future__ import annotations
+
+import bisect
+import datetime
+import hashlib
+import json
+import statistics
+from pathlib import Path
+from typing import Any, Sequence
+
+from tools.hvac_afdd.acquire import acquire_from_r2_live, acquire_from_sqlite
+from tools.hvac_afdd.domain import (
+    CHANNEL_WORD_ENTITIES,
+    CORE_ENTITIES,
+    CST,
+    DISABLED_BY_INTEGRATION_REGISTERS,
+    FC03_DRIFT_AUDIT_ADDRESSES,
+    H6_AUTOMATION_ENTITIES,
+    H6_CUTOVER_ISO,
+    H6_CUTOVER_TS,
+    H6_SCRIPT_ENTITIES,
+    REGISTER_SCALING,
+    REGISTER_TO_RECORDER_ENTITY,
+    SCHEMA_VERSION,
+    UNREAD_DYNAMIC_AUDIT_REGISTERS,
+    V221_READ_ADDRESSES,
+    ZONES,
+    ZONES_BY_ADDR,
+    AcquiredDataset,
+    FC03Baseline,
+    FPTStatus,
+    HAEvent,
+    PEStatus,
+    day_cst,
+    format_cst,
+)
+from tools.hvac_afdd.physics import (
+    STD_ATM_BAR,
+    STD_ATM_KPA,
+    build_grid_segments,
+    build_thermal_intervals,
+    detect_away_pulses,
+    detect_compressor_cycles,
+    detect_hydronic_cycles,
+    detect_temp_drops,
+    dew_point_c,
+    dist_summary,
+    error_summary,
+    eval_fopdt_holdout,
+    evaluate_bit12_hysteresis,
+    evaluate_r410a_residuals,
+    fit_fopdt_post_mixing,
+    fit_rc_trajectory_ode,
+    humidity_ratio_g_kg,
+    intersect_intervals,
+    per_cycle_prewhitened_ccf,
+    pooled_ccf,
+    quantile,
+    r410a_quantization_floor_bar,
+    scan_cooccurrence_fisher,
+    simulate_rc_trajectory,
+    subtract_intervals,
+    summer_condensation_matrix,
+    union_intervals,
+)
+
+
+def _num_pts(dataset: AcquiredDataset, eid: str) -> list[tuple[float, float | None]]:
+    return [(s.ts, s.numeric) for s in dataset.series.get(eid, ())]
+
+
+def _valid_num_pts(dataset: AcquiredDataset, eid: str) -> list[tuple[float, float]]:
+    return [(s.ts, s.numeric) for s in dataset.series.get(eid, ()) if s.numeric is not None]
+
+
+def _text_pts(dataset: AcquiredDataset, eid: str) -> list[tuple[float, str]]:
+    return [
+        (s.ts, s.state_text)
+        for s in dataset.series.get(eid, ())
+        if s.state_text not in (None, "", "unavailable", "unknown")
+    ]
+
+
+def _attr_num_pts(dataset: AcquiredDataset, eid: str, attr_key: str, scale: float = 1.0) -> list[tuple[float, float]]:
+    out: list[tuple[float, float]] = []
+    for s in dataset.series.get(eid, ()):
+        raw = s.attrs.get(attr_key)
+        if raw is None:
+            continue
+        try:
+            out.append((s.ts, float(raw) * scale))
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _val_at(ts_arr: Sequence[float], val_arr: Sequence[Any], t: float) -> Any:
+    i = bisect.bisect_right(ts_arr, t) - 1
+    return val_arr[i] if i >= 0 else None
+
+
+def _compute_cycling_and_residuals(
+    dataset: AcquiredDataset,
+) -> tuple[dict[str, Any], dict[str, Any], tuple[int, int, int, int], list[dict[str, object]]]:
+    """Compute thermodynamic residuals, cycling KPIs, and aligned bit12 samples."""
+    seg_tuples = [(s.start_ts, s.end_ts) for s in dataset.segments]
+    raw_num: dict[str, Sequence[tuple[float, float | None]]] = {
+        "1027": _num_pts(dataset, CORE_ENTITIES["outdoor_temp_1027"]),
+        "1028": _num_pts(dataset, CORE_ENTITIES["outdoor_rh_1028"]),
+        "1029": _num_pts(dataset, CORE_ENTITIES["proc_air_temp_1029"]),
+        "1030": _num_pts(dataset, CORE_ENTITIES["proc_air_rh_1030"]),
+        "1045": _num_pts(dataset, CORE_ENTITIES["ref_humidity_ratio_1045"]),
+        "1046": _num_pts(dataset, CORE_ENTITIES["proc_humidity_ratio_1046"]),
+        "1048": _num_pts(dataset, CORE_ENTITIES["stage_1048"]),
+        "1050": _num_pts(dataset, CORE_ENTITIES["stage_word_1050"]),
+        "1057": _num_pts(dataset, CORE_ENTITIES["supply_water_1057"]),
+        "1143": _num_pts(dataset, CORE_ENTITIES["hydronic_1143"]),
+        "1162": _num_pts(dataset, CORE_ENTITIES["low_sat_temp_1162"]),
+        "1163": _num_pts(dataset, CORE_ENTITIES["low_pressure_1163"]),
+        "1164": _num_pts(dataset, CORE_ENTITIES["high_sat_temp_1164"]),
+        "1165": _num_pts(dataset, CORE_ENTITIES["high_pressure_1165"]),
+    }
+    for z in ZONES:
+        raw_num[f"{z.group_base_addr}_t"] = _num_pts(dataset, z.temp_entity)
+        raw_num[f"{z.group_base_addr}_h"] = _num_pts(dataset, z.rh_entity)
+        raw_num[f"{z.group_base_addr}_d"] = _num_pts(dataset, z.dew_entity)
+
+    grid10 = build_grid_segments(
+        seg_tuples,
+        raw_num,
+        10.0,
+        initial_lookback_sec=25.0,
+        unbounded_keys=frozenset({"1143"}),
+    )
+
+    low_active_pairs: list[tuple[float, float]] = []
+    high_active_pairs: list[tuple[float, float]] = []
+    low_idle_pairs: list[tuple[float, float]] = []
+    high_idle_pairs: list[tuple[float, float]] = []
+    w_1045_errs: list[float] = []
+    w_1046_errs: list[float] = []
+    dp_errs: dict[str, list[float]] = {z.zone_id.value: [] for z in ZONES}
+    dp_vals: dict[str, list[float]] = {z.zone_id.value: [] for z in ZONES}
+    supply_margins: dict[str, list[float]] = {z.zone_id.value: [] for z in ZONES}
+
+    total_sec = 0.0
+    on_sec = 0.0
+    on_durs: list[float] = []
+    off_durs: list[float] = []
+    bit12_durs: list[float] = []
+    active_dps: list[float] = []
+    starts = 0
+    stops = 0
+    bit12_rises = 0
+    bit12_falls = 0
+    bit0_sync_match = 0
+    bit0_sync_total = 0
+    bit0_1143_match = 0
+    bit0_1143_total = 0
+    by_day: dict[str, dict[str, Any]] = {}
+    bit12_samples: list[dict[str, object]] = []
+
+    for gs in grid10:
+        seg_idx = int(gs["seg_idx"])  # type: ignore[arg-type]
+        times: list[float] = gs["times"]  # type: ignore[assignment]
+        cols: dict[str, list[float | None]] = gs["cols"]  # type: ignore[assignment]
+        prev_on: bool | None = None
+        cur_on_start: float | None = None
+        cur_off_start: float | None = None
+        prev_b12: int | None = None
+        cur_b12_start: float | None = None
+
+        for i, t in enumerate(times):
+            v48 = cols["1048"][i]
+            v50 = cols["1050"][i]
+            v62, v63 = cols["1162"][i], cols["1163"][i]
+            v64, v65 = cols["1164"][i], cols["1165"][i]
+            v27, v28, v45 = cols["1027"][i], cols["1028"][i], cols["1045"][i]
+            v29, v30, v46 = cols["1029"][i], cols["1030"][i], cols["1046"][i]
+            v57, v143 = cols["1057"][i], cols["1143"][i]
+
+            is_active = (
+                v48 is not None
+                and v48 > 0.0
+                and v63 is not None
+                and v65 is not None
+                and (v65 - v63) >= 2.0
+            )
+            is_idle = v48 is not None and v48 == 0.0
+
+            if v62 is not None and v63 is not None:
+                if is_active:
+                    low_active_pairs.append((v62, v63))
+                elif is_idle:
+                    low_idle_pairs.append((v62, v63))
+            if v64 is not None and v65 is not None:
+                if is_active:
+                    high_active_pairs.append((v64, v65))
+                elif is_idle:
+                    high_idle_pairs.append((v64, v65))
+
+            if v27 is not None and v28 is not None and v45 is not None:
+                w_std = humidity_ratio_g_kg(v27, v28, STD_ATM_KPA)
+                if w_std is not None:
+                    w_1045_errs.append(v45 - w_std)
+            if v29 is not None and v30 is not None and v46 is not None:
+                w_std = humidity_ratio_g_kg(v29, v30, STD_ATM_KPA)
+                if w_std is not None:
+                    w_1046_errs.append(v46 - w_std)
+
+            for z in ZONES:
+                zt = cols[f"{z.group_base_addr}_t"][i]
+                zh = cols[f"{z.group_base_addr}_h"][i]
+                zd = cols[f"{z.group_base_addr}_d"][i]
+                if zt is not None and zh is not None and zd is not None:
+                    td_calc = dew_point_c(zt, zh)
+                    if td_calc is not None:
+                        dp_errs[z.zone_id.value].append(zd - td_calc)
+                    dp_vals[z.zone_id.value].append(zd)
+                    if v57 is not None and v143 is not None and v143 >= 0.5:
+                        supply_margins[z.zone_id.value].append(v57 - zd)
+
+            day = day_cst(t)
+            d_rec = by_day.setdefault(day, {"total_min": 0.0, "on_min": 0.0, "starts": 0, "bit12_rises": 0})
+            if v48 is not None:
+                total_sec += 10.0
+                d_rec["total_min"] += 10.0 / 60.0
+                is_on = v48 > 0.0
+                if is_on:
+                    on_sec += 10.0
+                    d_rec["on_min"] += 10.0 / 60.0
+                    if v63 is not None and v65 is not None:
+                        active_dps.append(v65 - v63)
+                if prev_on is not None and is_on != prev_on:
+                    if is_on:
+                        starts += 1
+                        d_rec["starts"] += 1
+                        cur_on_start = t
+                        if cur_off_start is not None:
+                            off_durs.append((t - cur_off_start) / 60.0)
+                    else:
+                        stops += 1
+                        cur_off_start = t
+                        if cur_on_start is not None:
+                            on_durs.append((t - cur_on_start) / 60.0)
+                prev_on = is_on
+
+                if v50 is not None:
+                    iv50 = int(v50)
+                    b0 = iv50 & 1
+                    b12 = (iv50 >> 12) & 1
+                    bit0_sync_total += 1
+                    is_match = b0 == (1 if v48 == 0.0 else 0)
+                    if is_match:
+                        bit0_sync_match += 1
+                    if v143 is not None and v143 >= 0.5:
+                        bit0_1143_total += 1
+                        if is_match:
+                            bit0_1143_match += 1
+                    if prev_b12 is not None and b12 != prev_b12:
+                        if b12 == 1:
+                            bit12_rises += 1
+                            d_rec["bit12_rises"] += 1
+                            cur_b12_start = t
+                        else:
+                            bit12_falls += 1
+                            if cur_b12_start is not None:
+                                bit12_durs.append((t - cur_b12_start) / 60.0)
+                    prev_b12 = b12
+                    bit12_samples.append({
+                        "seg_idx": seg_idx,
+                        "ts": t,
+                        "day": day,
+                        "bit12": b12,
+                        "t1029": v29,
+                        "s1048": v48,
+                    })
+
+    for d_rec in by_day.values():
+        d_rec["total_min"] = round(d_rec["total_min"], 1)
+        d_rec["on_min"] = round(d_rec["on_min"], 1)
+        d_rec["duty_pct"] = round(d_rec["on_min"] / d_rec["total_min"] * 100.0, 2) if d_rec["total_min"] > 0 else 0.0
+
+    winter_margins: dict[str, Any] = {}
+    for z in ZONES:
+        zk = z.zone_id.value
+        dvs = sorted(dp_vals[zk])
+        sm = sorted(supply_margins[zk])
+        if not dvs:
+            winter_margins[zk] = {"n": 0, "status": "UNTESTED"}
+            continue
+        dp_max = dvs[-1]
+        dp_med = statistics.median(dvs)
+        margin_max = round(15.0 - dp_max, 1)
+        summer_status = "SAFE" if margin_max >= 2.0 else ("WARN_BUFFER" if margin_max >= 0.0 else "CONDENSATION_RISK")
+        winter_margins[zk] = {
+            "n": len(dvs),
+            "dew_point_min_C": round(dvs[0], 1),
+            "dew_point_median_C": round(dp_med, 1),
+            "dew_point_p95_C": round(quantile(dvs, 0.95) or dp_max, 1),
+            "dew_point_max_C": round(dp_max, 1),
+            "margin_vs_1057_active_min_C": round(sm[0], 1) if sm else None,
+            "margin_vs_1057_active_med_C": round(statistics.median(sm), 1) if sm else None,
+            "margin_vs_summer_15C_at_winter_max_dp_C": margin_max,
+            "margin_vs_summer_15C_at_winter_med_dp_C": round(15.0 - dp_med, 1),
+            "summer_15C_status": summer_status,
+        }
+
+    w1045 = error_summary(w_1045_errs)
+    w1046 = error_summary(w_1046_errs)
+    residuals = {
+        "r410a_model": f"Lemmon-2003_bubble_pL_std_{STD_ATM_BAR}bar",
+        "r410a_quantization_floor_bar": r410a_quantization_floor_bar(),
+        "r410a_low_active_1162_1163": evaluate_r410a_residuals(
+            low_active_pairs, p_atm_bar=STD_ATM_BAR, curve="pL", anomaly_p95_threshold_bar=0.1
+        ),
+        "r410a_high_active_1164_1165": evaluate_r410a_residuals(
+            high_active_pairs, p_atm_bar=STD_ATM_BAR, curve="pL", anomaly_p95_threshold_bar=0.1
+        ),
+        "r410a_low_idle_1162_1163": evaluate_r410a_residuals(
+            low_idle_pairs, p_atm_bar=STD_ATM_BAR, curve="pL", anomaly_p95_threshold_bar=0.5
+        ),
+        "r410a_high_idle_1164_1165": evaluate_r410a_residuals(
+            high_idle_pairs, p_atm_bar=STD_ATM_BAR, curve="pL", anomaly_p95_threshold_bar=0.5
+        ),
+        "humidity_ratio_1045_std_patm": {
+            **w1045,
+            "threshold_g_kg": 0.2,
+            "status": "UNTESTED" if w1045.get("n", 0) == 0 else ("FAIL" if float(w1045["abs_mae"]) > 0.2 else "PASS"),
+        },
+        "humidity_ratio_1046_std_patm": {
+            **w1046,
+            "threshold_g_kg": 0.2,
+            "status": "UNTESTED" if w1046.get("n", 0) == 0 else ("FAIL" if float(w1046["abs_mae"]) > 0.2 else "PASS"),
+        },
+        "dew_point_residuals_C": {
+            zk: {
+                **err_summary,
+                "threshold_C": 0.3,
+                "status": "UNTESTED" if err_summary.get("n", 0) == 0 else ("FAIL" if float(err_summary["abs_mae"]) > 0.3 else "PASS"),
+            }
+            for zk, err_summary in ((zk, error_summary(errs)) for zk, errs in sorted(dp_errs.items()))
+        },
+        "anti_condensation_margins": {
+            "winter_observed_and_vs_15C": winter_margins,
+            "summer_15C_supply_scenarios": summer_condensation_matrix(15.0),
+        },
+    }
+
+    short_lt5 = sum(1 for d in on_durs if d < 5.0)
+    short_lt10 = sum(1 for d in on_durs if d < 10.0)
+    total_h = total_sec / 3600.0
+    cycling_kpis = {
+        "observed_hours": round(total_h, 2),
+        "compressor_starts": starts,
+        "compressor_stops": stops,
+        "starts_per_hour": round(starts / total_h, 2) if total_h > 0 else 0.0,
+        "duty_cycle_pct": round(on_sec / total_sec * 100.0, 2) if total_sec > 0 else 0.0,
+        "on_duration_min": dist_summary(on_durs, 2),
+        "off_duration_min": dist_summary(off_durs, 2),
+        "short_cycle_lt5m_count": short_lt5,
+        "short_cycle_lt10m_count": short_lt10,
+        "short_cycle_lt10m_pct": round(short_lt10 / len(on_durs) * 100.0, 2) if on_durs else 0.0,
+        "active_dp_bar": dist_summary(active_dps, 2),
+        "bit12_rises": bit12_rises,
+        "bit12_falls": bit12_falls,
+        "bit12_duration_min": dist_summary(bit12_durs, 2),
+        "bit0_1048_zero_sync_unconditional_pct": round(bit0_sync_match / bit0_sync_total * 100.0, 4) if bit0_sync_total else None,
+        "bit0_1048_zero_sync_when_1143_eq1_pct": round(bit0_1143_match / bit0_1143_total * 100.0, 4) if bit0_1143_total else None,
+        "by_day": dict(sorted(by_day.items())),
+    }
+    return residuals, cycling_kpis, (bit0_sync_match, bit0_sync_total, bit0_1143_match, bit0_1143_total), bit12_samples
+
+
+def _compute_lags(dataset: AcquiredDataset) -> dict[str, Any]:
+    """Compute routed per-cycle prewhitened CCF lags and 1143 post-mixing FOPDT health."""
+    long_segs = [(s.start_ts, s.end_ts) for s in dataset.segments if s.duration_min >= 10.0]
+    raw_series: dict[str, Sequence[tuple[float, float | None]]] = {
+        "1057": _num_pts(dataset, CORE_ENTITIES["supply_water_1057"]),
+        "1060": _num_pts(dataset, CORE_ENTITIES["return_water_1060"]),
+        "1048": _num_pts(dataset, CORE_ENTITIES["stage_1048"]),
+        "1029": _num_pts(dataset, CORE_ENTITIES["proc_air_temp_1029"]),
+        "1163": _num_pts(dataset, CORE_ENTITIES["low_pressure_1163"]),
+        "1165": _num_pts(dataset, CORE_ENTITIES["high_pressure_1165"]),
+        "1143": _num_pts(dataset, CORE_ENTITIES["hydronic_1143"]),
+    }
+
+    gs10 = build_grid_segments(long_segs, raw_series, 10.0, initial_lookback_sec=0.0)
+    gs30 = build_grid_segments(long_segs, raw_series, 30.0, initial_lookback_sec=0.0)
+
+    # Filter grid segments where 1057/1060 actually have non-None data for hydronic CCF.
+    def _has_hydronic(gs: dict[str, object]) -> bool:
+        cols = gs["cols"]  # type: ignore[assignment]
+        return any(v is not None for v in cols["1057"]) and any(v is not None for v in cols["1060"])
+
+    hyd_gs10 = [gs for gs in gs10 if _has_hydronic(gs)]
+    hyd_gs30 = [gs for gs in gs30 if _has_hydronic(gs)]
+
+    comp_cycles_10 = detect_compressor_cycles(gs10, 10.0)
+    comp_cycles_30 = detect_compressor_cycles(gs30, 30.0)
+    hyd_cycles_30 = detect_hydronic_cycles(hyd_gs30, 30.0)
+
+    lag_1048_dp_10s = per_cycle_prewhitened_ccf(gs10, comp_cycles_10, "1048", "dp", 10.0, max_lag_sec=300)
+    lag_1057_1060_30s = per_cycle_prewhitened_ccf(hyd_gs30, hyd_cycles_30, "1057", "1060", 30.0, max_lag_sec=420)
+    lag_dp_1029_30s = per_cycle_prewhitened_ccf(gs30, comp_cycles_30, "dp", "1029", 30.0, max_lag_sec=300)
+    neg_hyd_30s = per_cycle_prewhitened_ccf(
+        hyd_gs30, hyd_cycles_30, "dp", "1057", 30.0, max_lag_sec=300, is_neg_control=True
+    )
+    pooled_raw_neg = pooled_ccf(hyd_gs10, "dp", "1057", 10.0, 600, diff=False)
+    pooled_diff_neg = pooled_ccf(hyd_gs10, "dp", "1057", 10.0, 300, diff=True)
+
+    # Dynamic 1143 0->1 step detection for post-mixing (+3m..+45m) FOPDT fit.
+    h143_pts = _valid_num_pts(dataset, CORE_ENTITIES["hydronic_1143"])
+    step_events: list[float] = []
+    for seg in dataset.segments:
+        prev_val: float | None = None
+        for ts, val in h143_pts:
+            if ts < seg.start_ts:
+                prev_val = val
+                continue
+            if ts > seg.end_ts:
+                break
+            if prev_val is not None and prev_val < 0.5 and val >= 0.5:
+                step_events.append(ts)
+            prev_val = val
+
+    post_mix_windows: list[tuple[str, list[float], list[float]]] = []
+    for t_step in step_events:
+        w0 = t_step + 180.0
+        w1 = t_step + 2700.0
+        gs_match = next(
+            (g for g in gs10 if float(g["start_ts"]) <= w0 and float(g["end_ts"]) >= t_step + 900.0),  # type: ignore[arg-type]
+            None,
+        )
+        if gs_match is None:
+            continue
+        times: list[float] = gs_match["times"]  # type: ignore[assignment]
+        cols: dict[str, list[float | None]] = gs_match["cols"]  # type: ignore[assignment]
+        u_win: list[float] = []
+        y_win: list[float] = []
+        for idx, t in enumerate(times):
+            if w0 <= t <= w1:
+                u_v, y_v = cols["1057"][idx], cols["1060"][idx]
+                if u_v is not None and y_v is not None:
+                    u_win.append(u_v)
+                    y_win.append(y_v)
+        if len(u_win) >= 30:
+            post_mix_windows.append((format_cst(t_step), u_win, y_win))
+
+    if post_mix_windows:
+        fopdt_joint = fit_fopdt_post_mixing([(u, y) for _, u, y in post_mix_windows], dt=10.0)
+        per_step = {
+            ts_str: fit_fopdt_post_mixing([(u, y)], dt=10.0)
+            for ts_str, u, y in post_mix_windows
+        }
+        holdout = None
+        if len(post_mix_windows) >= 2:
+            f0 = per_step[post_mix_windows[0][0]]
+            holdout = eval_fopdt_holdout(
+                post_mix_windows[1][1],
+                post_mix_windows[1][2],
+                int(f0["theta_sec"]),
+                int(f0["tau_sec"]),
+                float(f0["K_gain"]),
+                float(f0["offset_c"]),
+                dt=10.0,
+            )
+        fopdt_block: dict[str, Any] = {
+            "status": "EXCITED",
+            "window": "T_step+3m .. T_step+45m (post-initial-mixing)",
+            "joint_fit": fopdt_joint,
+            "per_step": per_step,
+            "step1_to_step2_holdout": holdout,
+        }
+    else:
+        fopdt_block = {
+            "status": PEStatus.PE_UNEXCITED.value,
+            "window": "T_step+3m .. T_step+45m (post-initial-mixing)",
+            "n_steps": 0,
+        }
+
+    return {
+        "recommended_method": "per_cycle_prewhitened_ccf + post_mixing_fopdt",
+        "grid_routing": {"1048->dp": "10s", "1057->1060": "30s", "dp->1029": "30s"},
+        "per_cycle_10s": {
+            "1048->dp": lag_1048_dp_10s,
+        },
+        "per_cycle_30s": {
+            "1057->1060": lag_1057_1060_30s,
+            "dp->1029": lag_dp_1029_30s,
+            "dp_vs_1057_neg_on_hydronic": neg_hyd_30s,
+        },
+        "raw_pooled_neg_ctrl_max_abs_r": pooled_raw_neg.get("max_abs_r"),
+        "pooled_prewhitened_neg_ctrl_max_abs_r": pooled_diff_neg.get("max_abs_r"),
+        "fopdt_1143_post_mixing": fopdt_block,
+    }
+
+
+def _compute_zone_gain(
+    dataset: AcquiredDataset,
+    drop_masks_by_addr: dict[int, list[tuple[float, float]]],
+) -> dict[str, Any]:
+    """Fit 2-param RC Trajectory-ODE model per canonical physical zone."""
+    p57 = _valid_num_pts(dataset, CORE_ENTITIES["supply_water_1057"])
+    p27 = _valid_num_pts(dataset, CORE_ENTITIES["outdoor_temp_1027"])
+    pyh = _attr_num_pts(dataset, CORE_ENTITIES["weather_fallback"], "temperature")
+    outdoor_source = "1027" if len(p27) >= 2 else ("weather.yu_hua_tai" if len(pyh) >= 2 else "missing")
+    tout_pts = p27 if len(p27) >= 2 else pyh
+
+    h143 = _valid_num_pts(dataset, CORE_ENTITIES["hydronic_1143"])
+    h143_ts = [p[0] for p in h143]
+    h143_vals = [p[1] for p in h143]
+
+    # Identify active hydronic heating episodes inside continuous segments (>=60m).
+    active_wins: list[tuple[float, float]] = []
+    for seg in dataset.segments:
+        if seg.duration_min < 60.0:
+            continue
+        cuts = [seg.start_ts] + [t for t in h143_ts if seg.start_ts < t < seg.end_ts] + [seg.end_ts]
+        for a, b in zip(cuts[:-1], cuts[1:]):
+            v = _val_at(h143_ts, h143_vals, a + 1.0)
+            if v is not None and v >= 0.5:
+                is_step = any(abs(t - a) < 1.0 and val >= 0.5 for t, val in h143)
+                w0 = a + 600.0 if is_step else a
+                if (b - w0) >= 3600.0:
+                    active_wins.append((w0, b))
+
+    # Prefer overnight heating episodes (19:55..09:20 CST) when multi-day data exists so
+    # daytime solar/occupancy gains do not wash out envelope RC balance.
+    overnight_wins: list[tuple[float, float]] = []
+    for a, b in active_wins:
+        d0 = day_cst(a)
+        d1 = day_cst(b)
+        cur_d = datetime.date.fromisoformat(d0) - datetime.timedelta(days=1)
+        end_d = datetime.date.fromisoformat(d1) + datetime.timedelta(days=1)
+        while cur_d <= end_d:
+            n_start = datetime.datetime(cur_d.year, cur_d.month, cur_d.day, 19, 55, 0, tzinfo=CST).timestamp()
+            n_end = datetime.datetime(cur_d.year, cur_d.month, cur_d.day, 9, 20, 0, tzinfo=CST).timestamp() + 86400.0
+            lo, hi = max(a, n_start), min(b, n_end)
+            if (hi - lo) >= 3600.0:
+                overnight_wins.append((lo, hi))
+            cur_d += datetime.timedelta(days=1)
+
+    episodes = overnight_wins if overnight_wins else active_wins
+    if len(episodes) >= 3:
+        train_eps = episodes[:-1]
+        holdout_ep: tuple[float, float] | None = episodes[-1]
+    elif len(episodes) == 2:
+        train_eps = [episodes[0]]
+        holdout_ep = episodes[1]
+    else:
+        train_eps = episodes
+        holdout_ep = None
+
+    zones_out: dict[str, Any] = {}
+    ranking_rows: list[dict[str, Any]] = []
+
+    for z in ZONES:
+        tz = _valid_num_pts(dataset, z.temp_entity)
+        tgt = _valid_num_pts(dataset, z.setpoint_entity)
+        masks = drop_masks_by_addr.get(z.group_base_addr, [])
+        train_ivs = [
+            build_thermal_intervals(tz, p57, tout_pts, tgt, a, b, drop_masks=masks, dt_sec=600.0)
+            for a, b in train_eps
+        ]
+        fit = fit_rc_trajectory_ode(train_ivs)
+        holdout_metrics: dict[str, Any] = {"n_pts": 0}
+        if holdout_ep is not None and fit.get("n_intervals", 0):
+            h_ivs = build_thermal_intervals(
+                tz, p57, tout_pts, tgt, holdout_ep[0], holdout_ep[1], drop_masks=masks, dt_sec=600.0
+            )
+            holdout_metrics = simulate_rc_trajectory(
+                h_ivs, float(fit["a_h_inv"] or 0.0), float(fit["b_h_inv"] or 0.0)
+            )
+
+        # Fallback fit with weather.yu_hua_tai if available.
+        fallback_fit: dict[str, Any] | None = None
+        if outdoor_source == "1027" and len(pyh) >= 2:
+            fb_ivs = [
+                build_thermal_intervals(tz, p57, pyh, tgt, a, b, drop_masks=masks, dt_sec=600.0)
+                for a, b in train_eps
+            ]
+            fallback_fit = fit_rc_trajectory_ode(fb_ivs)
+
+        zones_out[z.zone_id.value] = {
+            "zone_id": z.zone_id.value,
+            "physical_room_cn": z.physical_room_cn,
+            "group_base_addr": z.group_base_addr,
+            "temp_entity": z.temp_entity,
+            "climate_entity_legacy": z.climate_entity_legacy,
+            "traj_ode_rc": fit,
+            "traj_ode_rc_yuhuatai_fallback": fallback_fit,
+            "holdout_mae_C": holdout_metrics,
+        }
+        ranking_rows.append({
+            "zone_id": z.zone_id.value,
+            "physical_room_cn": z.physical_room_cn,
+            "group_base_addr": z.group_base_addr,
+            "a_h_inv": fit["a_h_inv"],
+            "b_h_inv": fit["b_h_inv"],
+            "eta": fit["eta"],
+            "t_eq_at_36_2_C": fit["t_eq_at_36_2_C"],
+        })
+
+    ranking = sorted(
+        ranking_rows,
+        key=lambda r: (
+            -(float(r["t_eq_at_36_2_C"]) if r["t_eq_at_36_2_C"] is not None else -999.0),
+            -float(r["eta"] or 0.0),
+            -float(r["a_h_inv"] or 0.0),
+        ),
+    )
+    return {
+        "recommended_model": "2param_RC_1027_TrajectoryODE",
+        "outdoor_source_used": outdoor_source,
+        "training_windows": [
+            {"start_cst": format_cst(a), "end_cst": format_cst(b)} for a, b in train_eps
+        ],
+        "holdout_window": (
+            {"start_cst": format_cst(holdout_ep[0]), "end_cst": format_cst(holdout_ep[1])}
+            if holdout_ep is not None
+            else None
+        ),
+        "zones": zones_out,
+        "hydraulic_effectiveness_ranking": ranking,
+    }
+
+
+def _load_climate_target_series(
+    dataset: AcquiredDataset,
+) -> dict[str, tuple[list[float], list[float]]]:
+    out: dict[str, tuple[list[float], list[float]]] = {}
+    for z in ZONES:
+        pts = _attr_num_pts(dataset, z.climate_entity_legacy, "temperature")
+        out[z.climate_entity_legacy] = ([p[0] for p in pts], [p[1] for p in pts])
+    return out
+
+
+def _extract_hvac_presence_warnings(events: Sequence[HAEvent], t0: float, t1: float) -> list[dict[str, Any]]:
+    hits: list[dict[str, Any]] = []
+    for ev in events:
+        if not (t0 <= ev.ts <= t1) or ev.event_type != "call_service":
+            continue
+        if ev.data.get("domain") != "system_log":
+            continue
+        sd = ev.data.get("service_data")
+        if not isinstance(sd, dict):
+            continue
+        if sd.get("logger") == "hvac_presence_automation" or "三恒" in str(sd.get("message", "")):
+            hits.append({"ts": ev.ts, "cst": format_cst(ev.ts), "message": sd.get("message")})
+    return hits
+
+
+def _count_hvac_rewrite_calls(events: Sequence[HAEvent], t0: float, t1: float) -> int:
+    target_entities = {
+        CORE_ENTITIES["home_mode_1034"],
+        CORE_ENTITIES["heating_setpoint_1062"],
+        CORE_ENTITIES["fan_speed_1047"],
+        *(z.climate_entity_legacy for z in ZONES),
+    }
+    count = 0
+    for ev in events:
+        if not (t0 < ev.ts < t1) or ev.event_type != "call_service":
+            continue
+        domain = ev.data.get("domain")
+        service = ev.data.get("service")
+        if (domain, service) not in (
+            ("switch", "turn_on"),
+            ("switch", "turn_off"),
+            ("climate", "set_temperature"),
+            ("number", "set_value"),
+        ):
+            continue
+        sd = ev.data.get("service_data")
+        eids = sd.get("entity_id") if isinstance(sd, dict) else None
+        if isinstance(eids, str):
+            eids_list = [eids]
+        elif isinstance(eids, list):
+            eids_list = [str(x) for x in eids]
+        else:
+            eids_list = []
+        if any(e in target_entities for e in eids_list):
+            count += 1
+    return count
+
+
+def _near_restart(ts: float, restart_windows: Sequence[tuple[float, float]]) -> bool:
+    return any((a - 5.0) <= ts <= (b + 30.0) for a, b in restart_windows)
+
+
+def _compute_fpt_matrix(
+    dataset: AcquiredDataset,
+    residuals: dict[str, Any],
+    cycling_kpis: dict[str, Any],
+) -> list[dict[str, Any]]:
+    """Compute core FPT-01..05,07 and H6 cutover-split H6-01..05 acceptance matrix."""
+    ts_home, v_home = zip(*_text_pts(dataset, CORE_ENTITIES["home_mode_1034"])) if _text_pts(dataset, CORE_ENTITIES["home_mode_1034"]) else ((), ())
+    ts_1062, v_1062 = zip(*_valid_num_pts(dataset, CORE_ENTITIES["heating_setpoint_1062"])) if _valid_num_pts(dataset, CORE_ENTITIES["heating_setpoint_1062"]) else ((), ())
+    ts_fan, v_fan = zip(*_valid_num_pts(dataset, CORE_ENTITIES["fan_speed_1047"])) if _valid_num_pts(dataset, CORE_ENTITIES["fan_speed_1047"]) else ((), ())
+    ts_1143, v_1143 = zip(*_valid_num_pts(dataset, CORE_ENTITIES["hydronic_1143"])) if _valid_num_pts(dataset, CORE_ENTITIES["hydronic_1143"]) else ((), ())
+    ts_mode, v_mode = zip(*_text_pts(dataset, CORE_ENTITIES["run_mode_1041"])) if _text_pts(dataset, CORE_ENTITIES["run_mode_1041"]) else ((), ())
+    ts_qw, v_qw = zip(*_text_pts(dataset, CORE_ENTITIES["whole_home_presence"])) if _text_pts(dataset, CORE_ENTITIES["whole_home_presence"]) else ((), ())
+    ts_apple, v_apple = zip(*_text_pts(dataset, CORE_ENTITIES["apple_home_presence"])) if _text_pts(dataset, CORE_ENTITIES["apple_home_presence"]) else ((), ())
+    ts_dual, v_dual = zip(*_text_pts(dataset, CORE_ENTITIES["dual_away_confirmed"])) if _text_pts(dataset, CORE_ENTITIES["dual_away_confirmed"]) else ((), ())
+    climates = _load_climate_target_series(dataset)
+
+    restart_windows: list[tuple[float, float]] = []
+    stop_t: float | None = None
+    for ev in dataset.events:
+        if ev.event_type == "homeassistant_stop":
+            stop_t = ev.ts
+        elif ev.event_type == "homeassistant_start":
+            restart_windows.append((stop_t if stop_t is not None else ev.ts - 10.0, ev.ts))
+            stop_t = None
+
+    # Core FPT-01..03 transitions across home_mode_1034 (separated into pre vs post H6 cutover).
+    away_checks: list[dict[str, Any]] = []
+    home_checks: list[dict[str, Any]] = []
+    prev_st: str | None = None
+    for t, st in zip(ts_home, v_home):
+        if t < dataset.window_start_ts:
+            prev_st = st
+            continue
+        if prev_st is not None and st != prev_st and not _near_restart(t, restart_windows):
+            t_chk = t + 90.0
+            s_1062 = _val_at(ts_1062, v_1062, t_chk)
+            s_fan = _val_at(ts_fan, v_fan, t_chk)
+            room_tgts = {eid: _val_at(c_ts, c_v, t_chk) for eid, (c_ts, c_v) in climates.items()}
+            window_epoch = "post_h6_cutover" if t >= H6_CUTOVER_TS else "pre_h6_cutover"
+            if st == "off":
+                ok = (
+                    s_1062 == 32.0
+                    and s_fan == 50.0
+                    and all(room_tgts.get(z.climate_entity_legacy) == z.away_target_c for z in ZONES)
+                )
+                away_checks.append({
+                    "ts": t,
+                    "cst": format_cst(t),
+                    "epoch": window_epoch,
+                    "passed": ok,
+                    "1062": s_1062,
+                    "fan": s_fan,
+                    "rooms": room_tgts,
+                })
+            elif st == "on":
+                ok = (
+                    s_1062 == 36.0
+                    and s_fan == 75.0
+                    and all(room_tgts.get(z.climate_entity_legacy) == z.home_target_c for z in ZONES)
+                )
+                idx_143 = bisect.bisect_left(ts_1143, t)
+                lat_143: float | None = None
+                for k in range(idx_143, len(ts_1143)):
+                    if v_1143[k] >= 0.5:
+                        lat_143 = round(ts_1143[k] - t, 1)
+                        break
+                home_checks.append({
+                    "ts": t,
+                    "cst": format_cst(t),
+                    "epoch": window_epoch,
+                    "passed": ok,
+                    "1062": s_1062,
+                    "fan": s_fan,
+                    "rooms": room_tgts,
+                    "interlock_1143_latency_sec": lat_143,
+                })
+        prev_st = st
+
+    # Last hvac_apply_home_heating trigger timestamps for 30m guard tracking.
+    home_heating_ts = [
+        ev.ts
+        for ev in dataset.events
+        if (
+            (ev.event_type == "script_started" and ev.data.get("entity_id") == H6_SCRIPT_ENTITIES["home_heating"])
+            or (
+                ev.event_type == "call_service"
+                and ev.data.get("domain") == "script"
+                and ev.data.get("service") == "hvac_apply_home_heating"
+            )
+        )
+    ]
+
+    def _last_home_heating_before(t: float) -> float | None:
+        idx = bisect.bisect_right(home_heating_ts, t) - 1
+        return home_heating_ts[idx] if idx >= 0 else None
+
+    def _is_heating_at(t: float) -> bool:
+        mode = _val_at(ts_mode, v_mode, t)
+        return mode in ("制热", "2", None)
+
+    def _verify_away_landing(t: float) -> dict[str, Any]:
+        t_chk = t + 90.0
+        hm = _val_at(ts_home, v_home, t_chk)
+        s_1062 = _val_at(ts_1062, v_1062, t_chk)
+        s_fan = _val_at(ts_fan, v_fan, t_chk)
+        rooms = {z.climate_entity_legacy: _val_at(*climates[z.climate_entity_legacy], t_chk) for z in ZONES}
+        warns = _extract_hvac_presence_warnings(dataset.events, t, t + 120.0)
+        ok = (
+            hm == "off"
+            and s_1062 == 32.0
+            and s_fan == 50.0
+            and all(rooms[z.climate_entity_legacy] == z.away_target_c for z in ZONES)
+            and len(warns) == 0
+        )
+        return {"cst": format_cst(t), "passed": ok, "home_mode": hm, "1062": s_1062, "fan": s_fan, "warnings": len(warns)}
+
+    # Build post-cutover dual_away rising edges and continuous both-off 20m episodes.
+    dual_rises_post: list[float] = []
+    prev_d: str | None = None
+    for t, st in zip(ts_dual, v_dual):
+        if t >= H6_CUTOVER_TS and st == "on" and prev_d in ("off", "unknown") and not _near_restart(t, restart_windows):
+            dual_rises_post.append(t)
+        prev_d = st
+
+    # Derive both-off intervals post-cutover from whole_home + apple presence.
+    both_off_20m_edges: list[tuple[float, float]] = []  # (edge_20m_ts, episode_end_ts)
+    pres_ts = sorted({t for t in (*ts_qw, *ts_apple) if t >= H6_CUTOVER_TS - 1800.0})
+    if pres_ts:
+        both_start: float | None = None
+        for t in pres_ts:
+            qw = _val_at(ts_qw, v_qw, t)
+            ap = _val_at(ts_apple, v_apple, t)
+            if qw == "off" and ap == "off":
+                if both_start is None:
+                    both_start = max(t, H6_CUTOVER_TS)
+            else:
+                if both_start is not None:
+                    if (t - both_start) >= 1200.0:
+                        both_off_20m_edges.append((both_start + 1200.0, t))
+                    both_start = None
+        if both_start is not None and (dataset.window_end_ts - both_start) >= 1200.0:
+            both_off_20m_edges.append((both_start + 1200.0, dataset.window_end_ts))
+
+    # Merge dual_away rising edges and inferred 20m edges (deduplicated within 90s).
+    # Only infer from both_off when dual_away was not already "on" at episode start
+    # (prevents HA restart state persistence from synthesizing a duplicate 20m edge).
+    filtered_both_off = [
+        (edge_t, end_t)
+        for edge_t, end_t in both_off_20m_edges
+        if _val_at(ts_dual, v_dual, (edge_t - 1200.0) + 5.0) != "on"
+    ]
+    candidate_20m_edges: list[tuple[float, float]] = list(filtered_both_off)
+    for dt_rise in dual_rises_post:
+        if not any(abs(dt_rise - et) <= 90.0 for et, _ in candidate_20m_edges):
+            # Find when dual_away stayed on until.
+            idx_next = bisect.bisect_right(ts_dual, dt_rise)
+            end_on = dataset.window_end_ts
+            for k in range(idx_next, len(ts_dual)):
+                if v_dual[k] != "on":
+                    end_on = ts_dual[k]
+                    break
+            candidate_20m_edges.append((dt_rise, end_on))
+    candidate_20m_edges.sort(key=lambda x: x[0])
+
+    h6_01_trials: list[dict[str, Any]] = []
+    h6_02_trials: list[dict[str, Any]] = []
+    already_away_dual_rearm_intercepted: list[str] = []
+    missed_away_setbacks: list[str] = []
+
+    for edge_ts, ep_end_ts in candidate_20m_edges:
+        if edge_ts < H6_CUTOVER_TS:
+            continue
+        hm_at_edge = _val_at(ts_home, v_home, edge_ts)
+        if hm_at_edge == "off":
+            already_away_dual_rearm_intercepted.append(format_cst(edge_ts))
+            continue
+        if hm_at_edge != "on" or not _is_heating_at(edge_ts):
+            continue
+        last_hh = _last_home_heating_before(edge_ts)
+        if last_hh is not None and (edge_ts - last_hh) < 1800.0:
+            t_catchup = last_hh + 1800.0
+            if ep_end_ts >= t_catchup and _val_at(ts_home, v_home, t_catchup - 1.0) == "on":
+                res = _verify_away_landing(t_catchup)
+                h6_02_trials.append(res)
+                if not res["passed"]:
+                    missed_away_setbacks.append(format_cst(t_catchup))
+        else:
+            res = _verify_away_landing(edge_ts)
+            h6_01_trials.append(res)
+            if not res["passed"]:
+                missed_away_setbacks.append(format_cst(edge_ts))
+
+    # H6-03: Apple off->on recovery while zai_jia_mo_shi == off & heating (post-cutover).
+    h6_03_trials: list[dict[str, Any]] = []
+    prev_ap: str | None = None
+    for t, st in zip(ts_apple, v_apple):
+        if t < H6_CUTOVER_TS:
+            prev_ap = st
+            continue
+        if prev_ap == "off" and st == "on" and not _near_restart(t, restart_windows):
+            hm_pre = _val_at(ts_home, v_home, t - 0.5)
+            if hm_pre == "off" and _is_heating_at(t):
+                t_chk = t + 90.0
+                hm_post = _val_at(ts_home, v_home, t_chk)
+                s_1062 = _val_at(ts_1062, v_1062, t_chk)
+                s_fan = _val_at(ts_fan, v_fan, t_chk)
+                rooms = {z.climate_entity_legacy: _val_at(*climates[z.climate_entity_legacy], t_chk) for z in ZONES}
+                rewrites = _count_hvac_rewrite_calls(dataset.events, t + 45.0, t + 85.0)
+                warns = _extract_hvac_presence_warnings(dataset.events, t, t + 120.0)
+                script_ran = any(
+                    (t - 2.0) <= ev.ts <= (t + 10.0)
+                    and (
+                        (ev.event_type == "script_started" and ev.data.get("entity_id") == H6_SCRIPT_ENTITIES["home_heating"])
+                        or (ev.event_type == "automation_triggered" and ev.data.get("entity_id") == H6_AUTOMATION_ENTITIES["home_recovery"])
+                        or (ev.event_type == "call_service" and ev.data.get("domain") == "script" and ev.data.get("service") == "hvac_apply_home_heating")
+                    )
+                    for ev in dataset.events
+                )
+                ok = (
+                    hm_post == "on"
+                    and s_1062 == 36.0
+                    and s_fan == 75.0
+                    and all(rooms[z.climate_entity_legacy] == z.home_target_c for z in ZONES)
+                    and rewrites == 0
+                    and len(warns) == 0
+                    and script_ran
+                )
+                h6_03_trials.append({
+                    "cst": format_cst(t),
+                    "passed": ok,
+                    "script_ran": script_ran,
+                    "rewrites_at_60s": rewrites,
+                    "warnings": len(warns),
+                    "1062": s_1062,
+                    "fan": s_fan,
+                    "rooms": rooms,
+                })
+        prev_ap = st
+
+    # H6-04 & H6-05 lock/single-source protection checks (post-cutover).
+    h6_04_trials: list[dict[str, Any]] = []
+    indoor_unlock_suppressed = 0
+    indoor_unlock_false_triggers = 0
+    home_ext_unlock_suppressed = 0
+    home_ext_unlock_false_triggers = 0
+
+    lock_samples = dataset.series.get(CORE_ENTITIES["lock_opened_event"], ())
+    prev_lock_st: str | None = None
+    for s in lock_samples:
+        if s.ts < H6_CUTOVER_TS:
+            if s.state_text not in (None, "", "unavailable", "unknown"):
+                prev_lock_st = s.state_text
+            continue
+        if s.state_text in (None, "", "unavailable", "unknown"):
+            continue
+        if prev_lock_st is not None and s.state_text != prev_lock_st:
+            ev_type = s.attrs.get("event_type")
+            method = s.attrs.get("操作方式")
+            is_fresh = True
+            try:
+                ev_dt = s.state_text.replace("Z", "+00:00")
+                ev_ts_parsed = datetime.datetime.fromisoformat(ev_dt).timestamp()
+                is_fresh = abs(s.ts - ev_ts_parsed) <= 120.0
+            except Exception:
+                is_fresh = False
+
+            fallback_fired = any(
+                (s.ts - 1.0) <= ev.ts <= (s.ts + 365.0)
+                and ev.event_type == "automation_triggered"
+                and ev.data.get("entity_id") == H6_AUTOMATION_ENTITIES["lock_fallback"]
+                for ev in dataset.events
+            )
+            hm_now = _val_at(ts_home, v_home, s.ts)
+            ap_now = _val_at(ts_apple, v_apple, s.ts)
+            if ev_type == "开锁" and (method in (11, None) or not is_fresh):
+                indoor_unlock_suppressed += 1
+                if fallback_fired:
+                    indoor_unlock_false_triggers += 1
+            elif ev_type == "开锁" and is_fresh and method not in (11, None):
+                if hm_now != "off" or ap_now != "off":
+                    home_ext_unlock_suppressed += 1
+                    if fallback_fired:
+                        home_ext_unlock_false_triggers += 1
+                elif _is_heating_at(s.ts):
+                    # Away-state valid exterior unlock: qualified if occupancy held or fallback triggered.
+                    qw_st = _val_at(ts_qw, v_qw, s.ts + 240.0)
+                    ap_after = _val_at(ts_apple, v_apple, s.ts + 240.0)
+                    if fallback_fired or (qw_st == "on" and ap_after == "off"):
+                        t_chk = s.ts + 360.0
+                        hm_post = _val_at(ts_home, v_home, t_chk)
+                        s_1062 = _val_at(ts_1062, v_1062, t_chk)
+                        s_fan = _val_at(ts_fan, v_fan, t_chk)
+                        warns = _extract_hvac_presence_warnings(dataset.events, s.ts, t_chk + 30.0)
+                        h6_04_trials.append({
+                            "cst": format_cst(s.ts),
+                            "passed": fallback_fired and hm_post == "on" and s_1062 == 36.0 and s_fan == 75.0 and not warns,
+                            "fallback_fired": fallback_fired,
+                            "home_mode_post": hm_post,
+                            "warnings": len(warns),
+                        })
+        prev_lock_st = s.state_text
+
+    # H6-05 single-source Apple drop protection post-cutover.
+    apple_single_drop_protected = 0
+    apple_single_drop_false_setbacks = 0
+    prev_ap = None
+    for t, st in zip(ts_apple, v_apple):
+        if t < H6_CUTOVER_TS:
+            prev_ap = st
+            continue
+        if prev_ap == "on" and st == "off" and not _near_restart(t, restart_windows):
+            if _val_at(ts_qw, v_qw, t) == "on" and _val_at(ts_home, v_home, t) == "on":
+                apple_single_drop_protected += 1
+                if _val_at(ts_home, v_home, t + 120.0) == "off" and _val_at(ts_qw, v_qw, t + 120.0) == "on":
+                    apple_single_drop_false_setbacks += 1
+        prev_ap = st
+
+    post_warnings = _extract_hvac_presence_warnings(dataset.events, H6_CUTOVER_TS, dataset.window_end_ts)
+    h6_05_faults = (
+        apple_single_drop_false_setbacks
+        + indoor_unlock_false_triggers
+        + home_ext_unlock_false_triggers
+        + len(missed_away_setbacks)
+        + len(post_warnings)
+    )
+    h6_05_observations = (
+        apple_single_drop_protected
+        + indoor_unlock_suppressed
+        + home_ext_unlock_suppressed
+        + len(already_away_dual_rearm_intercepted)
+        + len(h6_01_trials)
+        + len(h6_02_trials)
+    )
+    if h6_05_faults > 0:
+        h6_05_status = FPTStatus.FAIL.value
+    elif h6_05_observations > 0:
+        h6_05_status = FPTStatus.PASS.value
+    else:
+        h6_05_status = FPTStatus.UNTESTED.value
+
+    def _status_from_trials(trials: list[dict[str, Any]], key: str = "passed") -> str:
+        if not trials:
+            return FPTStatus.UNTESTED.value
+        return FPTStatus.PASS.value if all(bool(x.get(key)) for x in trials) else FPTStatus.FAIL.value
+
+    def _epoch_split(trials: list[dict[str, Any]], key: str = "passed") -> dict[str, dict[str, int]]:
+        out: dict[str, dict[str, int]] = {}
+        for ep in ("pre_h6_cutover", "post_h6_cutover"):
+            sub = [x for x in trials if x.get("epoch") == ep]
+            out[ep] = {"trials": len(sub), "passed": sum(1 for x in sub if x.get(key))}
+        return out
+
+    winter_margins = residuals["anti_condensation_margins"]["winter_observed_and_vs_15C"]
+    dp_maxes = [v["dew_point_max_C"] for v in winter_margins.values() if "dew_point_max_C" in v]
+    max_dp_winter = max(dp_maxes) if dp_maxes else None
+    active_dp_med = cycling_kpis["active_dp_bar"].get("median")
+    bit0_1143_pct = cycling_kpis.get("bit0_1048_zero_sync_when_1143_eq1_pct")
+    lat_ok_list = [
+        x["interlock_1143_latency_sec"] is not None and x["interlock_1143_latency_sec"] <= 900.0
+        for x in home_checks
+    ]
+
+    return [
+        {
+            "test_id": "FPT-01",
+            "name": "Away Setback Landing (scripts.yaml hvac_apply_away_setback)",
+            "source_ref": "scripts.yaml:hvac_apply_away_setback",
+            "expected": "1034=0 -> 1062=32.0C, fan=50%, 4 rooms=18.0C within 90s",
+            "trials": len(away_checks),
+            "passed": sum(1 for x in away_checks if x["passed"]),
+            "epoch_split": _epoch_split(away_checks),
+            "status": _status_from_trials(away_checks),
+            "details": away_checks,
+        },
+        {
+            "test_id": "FPT-02",
+            "name": "Home Heating Recovery Landing (scripts.yaml hvac_apply_home_heating)",
+            "source_ref": "scripts.yaml:hvac_apply_home_heating",
+            "expected": "1034=1 -> 1062=36.0C, fan=75%, rooms=24/25/26/25C within 90s",
+            "trials": len(home_checks),
+            "passed": sum(1 for x in home_checks if x["passed"]),
+            "epoch_split": _epoch_split(home_checks),
+            "status": _status_from_trials(home_checks),
+            "details": home_checks,
+        },
+        {
+            "test_id": "FPT-03",
+            "name": "1143 Hydronic Interlock Latency after 1034=1",
+            "source_ref": "sensor.lian_dong_hou_xuan_yuan_zi_1143",
+            "expected": "1143 transitions 0->1 within 15 min (900s) of home heating activation",
+            "trials": len(home_checks),
+            "passed": sum(1 for ok in lat_ok_list if ok),
+            "status": FPTStatus.UNTESTED.value if not home_checks else (FPTStatus.PASS.value if all(lat_ok_list) else FPTStatus.FAIL.value),
+            "latencies_sec": [x["interlock_1143_latency_sec"] for x in home_checks],
+        },
+        {
+            "test_id": "FPT-04",
+            "name": "1050 bit0 <-> (1048 == 0) Synchronization (Active 1143==1 vs All)",
+            "source_ref": "sensor.jie_duan_zi_1050 / sensor.ji_cun_qi_1048_dai_he_yan",
+            "expected": ">= 99.5% causal match when hydronic demand 1143==1",
+            "unconditional_sync_pct": cycling_kpis.get("bit0_1048_zero_sync_unconditional_pct"),
+            "conditional_1143_eq1_sync_pct": bit0_1143_pct,
+            "status": (
+                FPTStatus.UNTESTED.value
+                if bit0_1143_pct is None
+                else (FPTStatus.PASS.value if float(bit0_1143_pct) >= 99.5 else FPTStatus.WARN.value)
+            ),
+        },
+        {
+            "test_id": "FPT-05",
+            "name": "Active Compressor Refrigerant Differential Pressure (1048 > 0)",
+            "source_ref": "1165 - 1163",
+            "expected": "Active median dp >= 10.0 bar",
+            "active_dp_median_bar": active_dp_med,
+            "status": (
+                FPTStatus.UNTESTED.value
+                if active_dp_med is None
+                else (FPTStatus.PASS.value if float(active_dp_med) >= 10.0 else FPTStatus.FAIL.value)
+            ),
+        },
+        {
+            "test_id": "FPT-07",
+            "name": "Radiant Anti-Condensation Dew-Point Safety Margin",
+            "source_ref": "1088/1098/1108/1120 vs 15.0C summer benchmark",
+            "expected": "Max observed dew point < 15.0C",
+            "max_observed_dp_C": max_dp_winter,
+            "margin_to_15C_C": round(15.0 - max_dp_winter, 1) if max_dp_winter is not None else None,
+            "status": (
+                FPTStatus.UNTESTED.value
+                if max_dp_winter is None
+                else (FPTStatus.PASS.value if max_dp_winter < 15.0 else FPTStatus.FAIL.value)
+            ),
+        },
+        {
+            "test_id": "H6-01",
+            "cutover_cst": H6_CUTOVER_ISO,
+            "name": "Post-Cutover Dual-Source Away Setback (20m off while zai_jia_mo_shi==on)",
+            "source_ref": "template.yaml:hvac_dual_away_confirmed + automations.yaml:li_jia_kong_tiao_diao_di",
+            "expected": "Both off >=20m in home heating (outside 30m guard) lands away setback cleanly",
+            "trials": len(h6_01_trials),
+            "passed": sum(1 for x in h6_01_trials if x["passed"]),
+            "status": _status_from_trials(h6_01_trials),
+            "details": h6_01_trials,
+        },
+        {
+            "test_id": "H6-02",
+            "cutover_cst": H6_CUTOVER_ISO,
+            "name": "Post-Cutover 30m Post-Home-Heating Guard Catch-Up Template",
+            "source_ref": "automations.yaml:li_jia_kong_tiao_diao_di (template trigger)",
+            "expected": "20m edge blocked by 30m guard catches up on schedule at 30m expiry if still away",
+            "trials": len(h6_02_trials),
+            "passed": sum(1 for x in h6_02_trials if x["passed"]),
+            "status": _status_from_trials(h6_02_trials),
+            "details": h6_02_trials,
+        },
+        {
+            "test_id": "H6-03",
+            "cutover_cst": H6_CUTOVER_ISO,
+            "name": "Post-Cutover Apple Home Recovery + 60s Verify (0 rewrites, 0 alerts)",
+            "source_ref": "automations.yaml:dao_jia_kong_tiao_hui_fu + scripts.yaml:hvac_apply_home_heating",
+            "expected": "Apple off->on while away heating lands 36C/75%/24-25-26-25 with 0 60s rewrites & 0 warnings",
+            "trials": len(h6_03_trials),
+            "passed": sum(1 for x in h6_03_trials if x["passed"]),
+            "status": _status_from_trials(h6_03_trials),
+            "details": h6_03_trials,
+        },
+        {
+            "test_id": "H6-04",
+            "cutover_cst": H6_CUTOVER_ISO,
+            "name": "Post-Cutover Away Exterior Lock-Open Presence Fallback",
+            "source_ref": "automations.yaml:dao_jia_kai_suo_dou_di",
+            "expected": "Fresh exterior unlock while away & Apple off + 2-room 2m occupancy lands home heating",
+            "trials": len(h6_04_trials),
+            "passed": sum(1 for x in h6_04_trials if x["passed"]),
+            "status": _status_from_trials(h6_04_trials),
+            "details": h6_04_trials,
+        },
+        {
+            "test_id": "H6-05",
+            "cutover_cst": H6_CUTOVER_ISO,
+            "name": "Post-Cutover Guardrails & Dedup (Single-Source, Indoor Unlock, Already-Away Rearm)",
+            "source_ref": "automations.yaml:li_jia_kong_tiao_diao_di + dao_jia_kai_suo_dou_di",
+            "expected": "0 false triggers/setbacks, 0 missed away setbacks, 0 alerts; already-away dual rearm dedup intercepted",
+            "apple_single_drop_protected_count": apple_single_drop_protected,
+            "apple_single_drop_false_setbacks": apple_single_drop_false_setbacks,
+            "indoor_unlock_suppressed_count": indoor_unlock_suppressed,
+            "indoor_unlock_false_triggers": indoor_unlock_false_triggers,
+            "home_state_exterior_unlock_suppressed_count": home_ext_unlock_suppressed,
+            "home_state_unlock_false_triggers": home_ext_unlock_false_triggers,
+            "already_away_dual_rearm_intercepted_count": len(already_away_dual_rearm_intercepted),
+            "already_away_dual_rearm_intercepted_cst": already_away_dual_rearm_intercepted,
+            "missed_away_setbacks": missed_away_setbacks,
+            "presence_automation_warnings": post_warnings,
+            "status": h6_05_status,
+        },
+    ]
+
+
+def _compute_pe_coverage(dataset: AcquiredDataset, bit12_samples: Sequence[dict[str, object]]) -> dict[str, Any]:
+    """Compute Persistence-of-Excitation coverage across modes, valves, channels, and entities."""
+    def _distinct(eid: str) -> list[str]:
+        return sorted({
+            s.state_text
+            for s in dataset.series.get(eid, ())
+            if s.ts >= dataset.window_start_ts and s.state_text not in (None, "", "unavailable", "unknown")
+        })
+
+    hvac_ents = dataset.hvac_registry_entities
+    disabled_ents = sorted(e["entity_id"] for e in hvac_ents if e.get("disabled_by") is not None)
+    enabled_ents = sorted(e["entity_id"] for e in hvac_ents if e.get("disabled_by") is None)
+
+    dynamic_eids: list[dict[str, Any]] = []
+    constant_eids: list[dict[str, Any]] = []
+    unpopulated_eids: list[str] = []
+    for eid in enabled_ents:
+        dv = _distinct(eid)
+        if not dv:
+            unpopulated_eids.append(eid)
+        elif len(dv) == 1:
+            constant_eids.append({"entity_id": eid, "value": dv[0]})
+        else:
+            dynamic_eids.append({"entity_id": eid, "distinct_count": len(dv)})
+
+    run_modes = _distinct(CORE_ENTITIES["run_mode_1041"])
+    mode_set = set(run_modes)
+
+    # Away setback PE across observed calendar days.
+    home_pts = [s for s in _text_pts(dataset, CORE_ENTITIES["home_mode_1034"]) if s[0] >= dataset.window_start_ts]
+    home_trans_days = {
+        day_cst(home_pts[i][0])
+        for i in range(1, len(home_pts))
+        if home_pts[i][1] != home_pts[i - 1][1]
+    }
+    observed_days = {day_cst(float(r["ts"])) for r in bit12_samples} or {
+        day_cst(dataset.window_start_ts),
+        day_cst(dataset.window_end_ts),
+    }
+    if not home_trans_days:
+        away_pe = PEStatus.PE_UNEXCITED.value
+    elif home_trans_days >= observed_days:
+        away_pe = PEStatus.EXCITED.value
+    else:
+        away_pe = PEStatus.PARTIAL_EXCITED.value
+
+    radiant_eids = [z.radiant_switch_legacy for z in ZONES] + [CORE_ENTITIES["kitchen_radiant_1133"]]
+    radiant_pe = (
+        PEStatus.EXCITED.value
+        if any(len(_distinct(eid)) >= 2 for eid in radiant_eids)
+        else PEStatus.PE_UNEXCITED.value
+    )
+    humidifier_vals = _distinct(CORE_ENTITIES["humidifier_1168"])
+    humidifier_pe = PEStatus.EXCITED.value if len(humidifier_vals) >= 2 else PEStatus.PE_UNEXCITED.value
+
+    channel_details = {eid: _distinct(eid) for eid in CHANNEL_WORD_ENTITIES}
+    channels_pe = (
+        PEStatus.EXCITED.value
+        if any(len(vals) >= 2 for vals in channel_details.values())
+        else PEStatus.PE_UNEXCITED.value
+    )
+
+    b12_days = {str(r["day"]) for r in bit12_samples if int(r["bit12"]) == 1}  # type: ignore[arg-type]
+    if not b12_days:
+        b12_pe = PEStatus.PE_UNEXCITED.value
+    elif observed_days and b12_days >= observed_days:
+        b12_pe = PEStatus.EXCITED.value
+    else:
+        b12_pe = PEStatus.PARTIAL_EXCITED.value
+
+    regimes = [
+        {"regime": "heating_mode_1041_2", "status": PEStatus.EXCITED.value if ("制热" in mode_set or "2" in mode_set) else PEStatus.PE_UNEXCITED.value, "observed_values": run_modes},
+        {"regime": "cooling_mode_1041_1", "status": PEStatus.EXCITED.value if ("制冷" in mode_set or "1" in mode_set) else PEStatus.PE_UNEXCITED.value, "observed_values": []},
+        {"regime": "ventilation_mode_1041_3", "status": PEStatus.EXCITED.value if ("通风" in mode_set or "3" in mode_set) else PEStatus.PE_UNEXCITED.value, "observed_values": []},
+        {"regime": "dehumidification_mode_1041_4", "status": PEStatus.EXCITED.value if ("除湿" in mode_set or "4" in mode_set) else PEStatus.PE_UNEXCITED.value, "observed_values": []},
+        {"regime": "away_setback_cycle", "status": away_pe, "transition_days": sorted(home_trans_days)},
+        {"regime": "zone_radiant_valves_1093_1103_1114_1116_1133", "status": radiant_pe},
+        {"regime": "humidifier_1168", "status": humidifier_pe, "observed_values": humidifier_vals},
+        {"regime": "channel_words_1134_1140", "status": channels_pe, "distinct_values_by_entity": channel_details},
+        {"regime": "bit12_high_air_temp_event_1050", "status": b12_pe, "active_days": sorted(b12_days)},
+    ]
+
+    return {
+        "hvac_modbus_total_entities": len(hvac_ents),
+        "enabled_entities": len(enabled_ents),
+        "disabled_by_integration_count": len(disabled_ents),
+        "disabled_entities": disabled_ents,
+        "dynamic_enabled_count": len(dynamic_eids),
+        "constant_populated_count": len(constant_eids),
+        "constant_populated_entities": constant_eids,
+        "legacy_unpopulated_count": len(unpopulated_eids),
+        "legacy_unpopulated_entities": unpopulated_eids,
+        "regime_matrix": regimes,
+    }
+
+
+def _scale_raw_register(addr: int, raw_int: int) -> float:
+    scaling, signed = REGISTER_SCALING.get(addr, (1.0, False))
+    val = raw_int - 0x10000 if (signed and raw_int >= 0x8000) else raw_int
+    return val * scaling
+
+
+def _compute_fc03_diff(dataset: AcquiredDataset) -> dict[str, Any]:
+    fc03: FC03Baseline | None = dataset.fc03
+    if fc03 is None:
+        return {"fc03_frames": 0, "status": FPTStatus.UNTESTED.value}
+
+    disabled_by_eid = {e["entity_id"]: e.get("disabled_by") for e in dataset.hvac_registry_entities}
+    dynamic_in_fc03: list[int] = []
+    unread_dynamic: list[dict[str, Any]] = []
+    read_but_disabled_dynamic: list[dict[str, Any]] = []
+
+    for addr in fc03.addresses:
+        raws = fc03.raw_series[addr]
+        is_dyn = min(raws) != max(raws)
+        if not is_dyn:
+            continue
+        dynamic_in_fc03.append(addr)
+        is_read = addr in V221_READ_ADDRESSES
+        if not is_read:
+            unread_dynamic.append({
+                "address": addr,
+                "expected_audit": addr in UNREAD_DYNAMIC_AUDIT_REGISTERS,
+                "fc03_raw_min": min(raws),
+                "fc03_raw_max": max(raws),
+                "distinct": len(set(raws)),
+            })
+        elif addr in DISABLED_BY_INTEGRATION_REGISTERS:
+            eid = DISABLED_BY_INTEGRATION_REGISTERS[addr]
+            dis = disabled_by_eid.get(eid, "integration")
+            if dis is not None:
+                read_but_disabled_dynamic.append({
+                    "address": addr,
+                    "entity_id": eid,
+                    "disabled_by": dis,
+                    "fc03_raw_min": min(raws),
+                    "fc03_raw_max": max(raws),
+                })
+
+    drift_table: list[dict[str, Any]] = []
+    for addr in FC03_DRIFT_AUDIT_ADDRESSES:
+        if addr not in fc03.raw_series:
+            continue
+        fc_scaled = [_scale_raw_register(addr, x) for x in fc03.raw_series[addr]]
+        fc_min = round(min(fc_scaled), 2)
+        fc_med = round(statistics.median(fc_scaled), 2)
+        fc_max = round(max(fc_scaled), 2)
+        eid = REGISTER_TO_RECORDER_ENTITY.get(addr)
+        rec_vals = [
+            v for t, v in _valid_num_pts(dataset, eid) if t >= dataset.window_start_ts
+        ] if eid else []
+        rec_min = round(min(rec_vals), 2) if rec_vals else None
+        rec_med = round(statistics.median(rec_vals), 2) if rec_vals else None
+        rec_max = round(max(rec_vals), 2) if rec_vals else None
+        exceeded_below = rec_min is not None and rec_min < fc_min
+        exceeded_above = rec_max is not None and rec_max > fc_max
+        drift_table.append({
+            "address": addr,
+            "entity_id": eid,
+            "fc03_min": fc_min,
+            "fc03_med": fc_med,
+            "fc03_max": fc_max,
+            "rec_n": len(rec_vals),
+            "rec_min": rec_min,
+            "rec_med": rec_med,
+            "rec_max": rec_max,
+            "med_drift": round(rec_med - fc_med, 2) if rec_med is not None else None,
+            "exceeded_below": exceeded_below,
+            "exceeded_above": exceeded_above,
+            "range_exceeded": exceeded_below or exceeded_above,
+        })
+
+    return {
+        "status": "AUDITED",
+        "fc03_frames": fc03.frame_count,
+        "fc03_addr_range": [fc03.addresses[0], fc03.addresses[-1]],
+        "fc03_total_addrs": len(fc03.addresses),
+        "fc03_dynamic_addrs_count": len(dynamic_in_fc03),
+        "v221_read_addrs_in_range": sum(1 for a in fc03.addresses if a in V221_READ_ADDRESSES),
+        "v221_unread_addrs_in_range": sum(1 for a in fc03.addresses if a not in V221_READ_ADDRESSES),
+        "unread_dynamic_registers": unread_dynamic,
+        "read_but_disabled_dynamic_registers": read_but_disabled_dynamic,
+        "baseline_vs_recorder_drift": drift_table,
+    }
+
+
+def _indep_delta(pts: Sequence[tuple[float, float]], t0: float, t1: float) -> float | None:
+    sub = [v for t, v in pts if (t0 - 180.0) <= t <= (t1 + 180.0)]
+    if len(sub) >= 2:
+        return round(min(sub) - sub[0], 2)
+    b = [v for t, v in pts if t <= t0]
+    a = [v for t, v in pts if t <= (t1 + 120.0)]
+    if b and a:
+        return round(a[-1] - b[-1], 2)
+    return None
+
+
+def _compute_drop_forensics(
+    dataset: AcquiredDataset,
+    bit12_samples: Sequence[dict[str, object]],
+) -> tuple[dict[str, Any], dict[int, list[tuple[float, float]]]]:
+    """Compute bit12 hysteresis evaluation, drop/pulse detection, and Fisher+BH FDR scans."""
+    bit12_entry_gated = evaluate_bit12_hysteresis(
+        bit12_samples, entry_temp_c=35.1, exit_temp_c=33.0, persist_sec=0.0, entry_gate_1048=True
+    )
+    bit12_persist_40s = evaluate_bit12_hysteresis(
+        bit12_samples, entry_temp_c=35.1, exit_temp_c=33.0, persist_sec=30.0, entry_gate_1048=True
+    )
+    days = sorted({str(r["day"]) for r in bit12_samples})
+    by_day_eval = {
+        d: evaluate_bit12_hysteresis(
+            [r for r in bit12_samples if r["day"] == d],
+            entry_temp_c=35.1,
+            exit_temp_c=33.0,
+            persist_sec=0.0,
+            entry_gate_1048=True,
+        )
+        for d in days
+    }
+
+    # Earliest timestamp covered by whole-home transitions or primary window.
+    wh_min_candidates = [ts_list[0] for ts_list in dataset.whole_home_transitions.values() if ts_list]
+    scan_start_ts = min(wh_min_candidates) if wh_min_candidates else dataset.window_start_ts
+    # Align scan start cleanly if whole-home DB starts slightly inside the day.
+    scan_start_ts = min(scan_start_ts, dataset.window_start_ts)
+    base_intervals = subtract_intervals([(scan_start_ts, dataset.window_end_ts)], dataset.bad_intervals)
+
+    p1095 = _valid_num_pts(dataset, ZONES_BY_ADDR[1095].temp_entity)
+    p1117 = _valid_num_pts(dataset, ZONES_BY_ADDR[1117].temp_entity)
+    drops_1095 = detect_temp_drops(p1095, 1800.0, 1.5, scan_start_ts)
+    drops_1117 = detect_temp_drops(p1117, 3600.0, 1.5, scan_start_ts)
+
+    lr_refs = ZONES_BY_ADDR[1095].ref_temp_entities
+    lr_pur = _valid_num_pts(dataset, lr_refs[0]) if len(lr_refs) >= 1 else []
+    lr_fan = _valid_num_pts(dataset, lr_refs[1]) if len(lr_refs) >= 2 else []
+    mb_refs = ZONES_BY_ADDR[1117].ref_temp_entities
+    mb_pur = _valid_num_pts(dataset, mb_refs[0]) if len(mb_refs) >= 1 else []
+
+    for ev in drops_1095:
+        ev["onset_str"] = format_cst(ev["onset_ts"])  # type: ignore[assignment]
+        ev["trough_str"] = format_cst(ev["trough_ts"])  # type: ignore[assignment]
+        ev["purifier_sa4_delta_C"] = _indep_delta(lr_pur, ev["onset_ts"], ev["trough_ts"])  # type: ignore[assignment]
+        ev["fan_p28_delta_C"] = _indep_delta(lr_fan, ev["onset_ts"], ev["trough_ts"])  # type: ignore[assignment]
+
+    for ev in drops_1117:
+        ev["onset_str"] = format_cst(ev["onset_ts"])  # type: ignore[assignment]
+        ev["trough_str"] = format_cst(ev["trough_ts"])  # type: ignore[assignment]
+        ev["purifier_va3_delta_C"] = _indep_delta(mb_pur, ev["onset_ts"], ev["trough_ts"])  # type: ignore[assignment]
+
+    # Build clean away intervals for regime-matched 1166 pulse forensics.
+    away_raw: list[tuple[float, float]] = []
+    away_start: float | None = None
+    for ts, st in _text_pts(dataset, CORE_ENTITIES["home_mode_1034"]):
+        if st == "off" and away_start is None:
+            away_start = ts
+        elif st == "on" and away_start is not None:
+            away_raw.append((away_start, ts))
+            away_start = None
+    if away_start is not None:
+        away_raw.append((away_start, dataset.window_end_ts))
+    away_intervals = intersect_intervals(base_intervals, union_intervals(away_raw))
+
+    p1166 = _valid_num_pts(dataset, CORE_ENTITIES["slow_temp_1166"])
+    pulses_1166 = detect_away_pulses(p1166, away_intervals)
+    for ev in pulses_1166:
+        ev["onset_str"] = format_cst(ev["onset_ts"])  # type: ignore[assignment]
+
+    t_1166_start = p1166[0][0] if p1166 else dataset.window_start_ts
+    away_1166_bg = intersect_intervals(away_intervals, [(t_1166_start, dataset.window_end_ts)])
+
+    scans = {
+        "1095_drops_onset_bg": scan_cooccurrence_fisher(
+            [float(e["onset_ts"]) for e in drops_1095],
+            dataset.whole_home_transitions,
+            base_intervals,
+            dataset.hvac_internal_entities,
+        ),
+        "1095_drops_trough_bg": scan_cooccurrence_fisher(
+            [float(e["trough_ts"]) for e in drops_1095],
+            dataset.whole_home_transitions,
+            base_intervals,
+            dataset.hvac_internal_entities,
+        ),
+        "1117_drops_onset_bg": scan_cooccurrence_fisher(
+            [float(e["onset_ts"]) for e in drops_1117],
+            dataset.whole_home_transitions,
+            base_intervals,
+            dataset.hvac_internal_entities,
+        ),
+        "1166_pulses_away_bg": scan_cooccurrence_fisher(
+            [float(e["onset_ts"]) for e in pulses_1166],
+            dataset.whole_home_transitions,
+            away_1166_bg,
+            dataset.hvac_internal_entities,
+        ),
+    }
+    total_sig = sum(int(sc["sig_non_hvac_count"]) for sc in scans.values())
+
+    drop_masks: dict[int, list[tuple[float, float]]] = {
+        1085: [],
+        1095: [(float(ev["onset_ts"]) - 300.0, float(ev["trough_ts"]) + 1500.0) for ev in drops_1095],
+        1105: [],
+        1117: [(float(ev["onset_ts"]) - 300.0, float(ev["trough_ts"]) + 1500.0) for ev in drops_1117],
+    }
+
+    forensics = {
+        "bit12_classifier": {
+            "recommended_rule": "1029 >= 35.1C AND 1048 > 0 -> latch ON until 1029 <= 33.0C (no exit gate on 1048)",
+            "entry_gated": bit12_entry_gated,
+            "persist_40s_entry_gated": bit12_persist_40s,
+            "by_day": by_day_eval,
+        },
+        "anomaly_events": {
+            "1095_drops_count": len(drops_1095),
+            "1095_drops": drops_1095,
+            "1117_drops_count": len(drops_1117),
+            "1117_drops": drops_1117,
+            "1166_away_pulses_count": len(pulses_1166),
+            "1166_away_pulses": pulses_1166,
+        },
+        "whole_home_cooccurrence_verdict": {
+            "total_sig_non_hvac_fdr_count": total_sig,
+            "verdict": "COOCCURRENCE_DETECTED" if total_sig > 0 else "NO_EXTERNAL_TRIGGER",
+            "scans": scans,
+        },
+    }
+    return forensics, drop_masks
+
+
+def analyze_dataset(dataset: AcquiredDataset) -> dict[str, Any]:
+    """Run all 8 deterministic AFDD domains on an AcquiredDataset."""
+    residuals, cycling_kpis, _, bit12_samples = _compute_cycling_and_residuals(dataset)
+    lags = _compute_lags(dataset)
+    drop_forensics, drop_masks = _compute_drop_forensics(dataset, bit12_samples)
+    zone_gain = _compute_zone_gain(dataset, drop_masks)
+    fpt_matrix = _compute_fpt_matrix(dataset, residuals, cycling_kpis)
+    pe_coverage = _compute_pe_coverage(dataset, bit12_samples)
+    fc03_diff = _compute_fc03_diff(dataset)
+
+    report_body: dict[str, Any] = {
+        "schema_version": SCHEMA_VERSION,
+        "as_of_ts": round(dataset.window_end_ts, 6),
+        "as_of_cst": format_cst(dataset.window_end_ts),
+        "window": {
+            "source": dataset.source,
+            "start_ts": round(dataset.window_start_ts, 6),
+            "end_ts": round(dataset.window_end_ts, 6),
+            "start_cst": format_cst(dataset.window_start_ts),
+            "end_cst": format_cst(dataset.window_end_ts),
+            "h6_cutover_cst": H6_CUTOVER_ISO,
+            "continuous_segments_count": len(dataset.segments),
+            "continuous_segments": [
+                {
+                    "seg_id": s.seg_id,
+                    "start_ts": round(s.start_ts, 6),
+                    "end_ts": round(s.end_ts, 6),
+                    "start_cst": format_cst(s.start_ts),
+                    "end_cst": format_cst(s.end_ts),
+                    "duration_min": s.duration_min,
+                    "break_reasons": list(s.break_reasons),
+                }
+                for s in dataset.segments
+            ],
+        },
+        "residuals": residuals,
+        "lags": lags,
+        "zone_gain": zone_gain,
+        "cycling_kpis": cycling_kpis,
+        "fpt_matrix": fpt_matrix,
+        "pe_coverage": pe_coverage,
+        "fc03_diff": fc03_diff,
+        "drop_forensics": drop_forensics,
+    }
+    canonical = json.dumps(report_body, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    report_sha256 = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return {**report_body, "report_sha256": report_sha256}
+
+
+def analyze_from_sqlite(
+    db_path: Path | str,
+    *,
+    whole_home_db_path: Path | str | None = None,
+    fc03_path: Path | str | None = None,
+    hours: float | None = None,
+) -> dict[str, Any]:
+    """Read local SQLite database read-only and return deterministic 8-domain AFDD report."""
+    dataset = acquire_from_sqlite(
+        db_path,
+        whole_home_db_path=whole_home_db_path,
+        fc03_path=fc03_path,
+        hours=hours,
+    )
+    return analyze_dataset(dataset)
+
+
+def analyze_from_r2_live(
+    *,
+    hours: float = 48.0,
+    fc03_path: Path | str | None = None,
+    ssh_host: str = "r2",
+) -> dict[str, Any]:
+    """Stream read-only WAL data via `ssh r2` and return deterministic 8-domain AFDD report."""
+    dataset = acquire_from_r2_live(hours=hours, fc03_path=fc03_path, ssh_host=ssh_host)
+    return analyze_dataset(dataset)
+
+
+def serialize_report(report: dict[str, Any], *, compact: bool = False) -> str:
+    """Serialize AFDD report deterministically (sort_keys=True)."""
+    if compact:
+        return json.dumps(report, separators=(",", ":"), sort_keys=True, ensure_ascii=False)
+    return json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False) + "\n"
