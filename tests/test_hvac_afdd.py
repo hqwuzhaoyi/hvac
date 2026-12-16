@@ -569,6 +569,18 @@ class Bit12HysteresisStateMachineTest(unittest.TestCase):
         self.assertEqual(res["pred_events"], 0)
 
     def test_end_to_end_bit12_40s_vs_35s_persistence(self) -> None:
+        # Direct 5s-sampled state-machine check distinguishing exact 35s vs 40s entry persistence
+        grid_35 = [
+            {"seg_idx": 0, "ts": float(ts), "day": "2026-12-16", "bit12": 0, "t1029": 35.5 if 10 <= ts <= 45 else 30.0, "s1048": 25.0}
+            for ts in range(0, 80, 5)
+        ]
+        grid_40 = [
+            {"seg_idx": 0, "ts": float(ts), "day": "2026-12-16", "bit12": 0, "t1029": 35.5 if 10 <= ts <= 50 else 30.0, "s1048": 25.0}
+            for ts in range(0, 80, 5)
+        ]
+        self.assertEqual(evaluate_bit12_hysteresis(grid_35, persist_sec=40.0)["pred_events"], 0)
+        self.assertEqual(evaluate_bit12_hysteresis(grid_40, persist_sec=40.0)["pred_events"], 1)
+
         t0 = float(math.ceil((H6_CUTOVER_TS + 60.0) / 10.0) * 10)
         with tempfile.TemporaryDirectory() as tmp:
             for pulse_sec, expected_events in ((35.0, 0), (40.0, 1)):
@@ -859,7 +871,7 @@ class H6CutoverAndGuardrailsTest(unittest.TestCase):
             fpt_mf = self._fpt_by_id(analyze_from_sqlite(db_miss_fb))
             self.assertEqual(fpt_mf["H6-04"]["status"], FPTStatus.FAIL.value)
 
-            # 4) Qualified 2 distinct rooms + >=120s continuous quan_wu WITH fallback & home heating landing -> PASS
+            # 4) Qualified 2 distinct rooms + >=120s continuous quan_wu WITH automation start + script -> PASS
             db_pass = Path(tmp) / "lock_pass.sqlite"
             rows_p = list(rows_q) + [
                 ("switch.zai_jia_mo_shi", unlock_t + 140.0, "on", None),
@@ -870,11 +882,144 @@ class H6CutoverAndGuardrailsTest(unittest.TestCase):
                 rows_p.append((cli_eid, t0, "heat", {"temperature": away_c}))
                 rows_p.append((cli_eid, unlock_t + 140.0, "heat", {"temperature": home_c}))
             events_p = [
-                ("automation_triggered", unlock_t + 138.0, {"entity_id": "automation.quan_wu_men_suo_dao_jia_cun_zai_dou_di"}),
+                ("automation_triggered", unlock_t + 0.1, {"entity_id": "automation.quan_wu_men_suo_dao_jia_cun_zai_dou_di"}),
+                ("script_started", unlock_t + 135.5, {"entity_id": "script.hvac_apply_home_heating"}),
             ]
             _create_mini_recorder_db(db_pass, rows_p, events_p)
             fpt_p = self._fpt_by_id(analyze_from_sqlite(db_pass))
             self.assertEqual(fpt_p["H6-04"]["status"], FPTStatus.PASS.value)
+            self.assertTrue(fpt_p["H6-04"]["details"][0]["automation_started"])
+            self.assertTrue(fpt_p["H6-04"]["details"][0]["heating_script_executed"])
+
+            # 5) P1-3a: automation starts at unlock+0.1s + qualified, states change WITHOUT heating script -> FAIL
+            db_start_only = Path(tmp) / "lock_start_only.sqlite"
+            _create_mini_recorder_db(
+                db_start_only,
+                rows_p,
+                [("automation_triggered", unlock_t + 0.1, {"entity_id": "automation.quan_wu_men_suo_dao_jia_cun_zai_dou_di"})],
+            )
+            fpt_so = self._fpt_by_id(analyze_from_sqlite(db_start_only))
+            self.assertEqual(fpt_so["H6-04"]["status"], FPTStatus.FAIL.value)
+            self.assertFalse(fpt_so["H6-04"]["details"][0]["heating_script_executed"])
+
+            # 6) P1-3a: automation starts at unlock+0.1s + timeout (50s spike < 120s) + no script -> UNTESTED
+            db_timeout = Path(tmp) / "lock_timeout.sqlite"
+            rows_to = _baseline_hvac_rows(t0, duration_min=40) + _unlock_rows() + [
+                ("binary_sensor.xiaomi_cn_820720333_p1_occupancy_status_p_2_1", t0, "off", None),
+                ("binary_sensor.linp_cn_1009370131_hb01_occupancy_status_p_2_1", t0, "off", None),
+                ("binary_sensor.xiaomi_cn_820720333_p1_occupancy_status_p_2_1", unlock_t + 15.0, "on", None),
+                ("binary_sensor.linp_cn_1009370131_hb01_occupancy_status_p_2_1", unlock_t + 45.0, "on", None),
+                ("input_boolean.quan_wu_you_ren", unlock_t + 10.0, "on", None),
+                ("input_boolean.quan_wu_you_ren", unlock_t + 60.0, "off", None),
+            ]
+            events_to = [
+                ("automation_triggered", unlock_t + 0.1, {"entity_id": "automation.quan_wu_men_suo_dao_jia_cun_zai_dou_di"}),
+            ]
+            _create_mini_recorder_db(db_timeout, rows_to, events_to)
+            fpt_to = self._fpt_by_id(analyze_from_sqlite(db_timeout))
+            self.assertEqual(fpt_to["H6-04"]["status"], FPTStatus.UNTESTED.value)
+
+            # 7) P1-3a negative check: script fires WITHOUT qualification -> FAIL (false_fallback_execution=True)
+            db_false_exec = Path(tmp) / "lock_false_exec.sqlite"
+            _create_mini_recorder_db(
+                db_false_exec,
+                rows_to,
+                events_to + [("script_started", unlock_t + 70.0, {"entity_id": "script.hvac_apply_home_heating"})],
+            )
+            fpt_fe = self._fpt_by_id(analyze_from_sqlite(db_false_exec))
+            self.assertEqual(fpt_fe["H6-04"]["status"], FPTStatus.FAIL.value)
+            self.assertTrue(fpt_fe["H6-04"]["details"][0]["false_fallback_execution"])
+
+            # 8) P1-3b: sequential non-overlapping rooms (room1 +15..30s, room2 +45s) -> FAIL if script omitted, PASS if executed
+            db_walk = Path(tmp) / "lock_walk.sqlite"
+            rows_w = _baseline_hvac_rows(t0, duration_min=40) + _unlock_rows() + [
+                ("binary_sensor.xiaomi_cn_820720333_p1_occupancy_status_p_2_1", t0, "off", None),
+                ("binary_sensor.linp_cn_1009370131_hb01_occupancy_status_p_2_1", t0, "off", None),
+                ("binary_sensor.xiaomi_cn_820720333_p1_occupancy_status_p_2_1", unlock_t + 15.0, "on", None),
+                ("binary_sensor.xiaomi_cn_820720333_p1_occupancy_status_p_2_1", unlock_t + 30.0, "off", None),
+                ("binary_sensor.linp_cn_1009370131_hb01_occupancy_status_p_2_1", unlock_t + 45.0, "on", None),
+                ("input_boolean.quan_wu_you_ren", unlock_t + 10.0, "on", None),
+            ]
+            _create_mini_recorder_db(db_walk, rows_w)
+            self.assertEqual(self._fpt_by_id(analyze_from_sqlite(db_walk))["H6-04"]["status"], FPTStatus.FAIL.value)
+
+            # 9) P1-3c: unavailable interrupts two 50s quan_wu holds -> UNTESTED
+            db_dropout = Path(tmp) / "lock_dropout.sqlite"
+            rows_do = list(rows_q) + [
+                ("input_boolean.quan_wu_you_ren", unlock_t + 65.0, "unavailable", None),
+                ("input_boolean.quan_wu_you_ren", unlock_t + 115.0, "on", None),
+                ("input_boolean.quan_wu_you_ren", unlock_t + 165.0, "off", None),
+            ]
+            _create_mini_recorder_db(db_dropout, rows_do)
+            self.assertEqual(self._fpt_by_id(analyze_from_sqlite(db_dropout))["H6-04"]["status"], FPTStatus.UNTESTED.value)
+
+            # 10) P1-3c: single room sensor only -> UNTESTED with distinct_rooms_observed == 1
+            db_partial = Path(tmp) / "lock_partial.sqlite"
+            rows_pt = _baseline_hvac_rows(t0, duration_min=40) + _unlock_rows() + [
+                ("binary_sensor.xiaomi_cn_820720333_p1_occupancy_status_p_2_1", t0, "off", None),
+                ("binary_sensor.xiaomi_cn_820720333_p1_occupancy_status_p_2_1", unlock_t + 15.0, "on", None),
+                ("input_boolean.quan_wu_you_ren", unlock_t + 10.0, "on", None),
+            ]
+            _create_mini_recorder_db(db_partial, rows_pt)
+            fpt_pt = self._fpt_by_id(analyze_from_sqlite(db_partial))
+            self.assertEqual(fpt_pt["H6-04"]["status"], FPTStatus.UNTESTED.value)
+            self.assertEqual(fpt_pt["H6-04"]["insufficient_evidence_unlocks"][0]["reason"], "missing_room_occupancy_history")
+            self.assertEqual(fpt_pt["H6-04"]["insufficient_evidence_unlocks"][0]["distinct_rooms_observed"], 1)
+
+    def test_h6_05_indoor_unlock_censoring_and_hours_window_bounding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            t0 = float(math.ceil((H6_CUTOVER_TS + 3600.0) / 10.0) * 10)
+            # P2-1: indoor unlock 10s before window end -> censored UNTESTED unless false trigger occurs
+            db_indoor = Path(tmp) / "indoor_tail.sqlite"
+            base_rows = _baseline_hvac_rows(t0, duration_min=30) + [
+                ("switch.zai_jia_mo_shi", t0, "off", None),
+                ("input_boolean.applejia_ting_you_ren", t0, "off", None),
+                ("input_boolean.quan_wu_you_ren", t0, "on", None),
+                (
+                    "event.loock_cn_1034598629_t1_lock_opened_e_2_1",
+                    t0 + 60.0,
+                    datetime.datetime.fromtimestamp(t0 + 60.0, CST).isoformat(),
+                    {"event_type": "开锁", "操作方式": 1},
+                ),
+                (
+                    "event.loock_cn_1034598629_t1_lock_opened_e_2_1",
+                    t0 + 1790.0,
+                    datetime.datetime.fromtimestamp(t0 + 1790.0, CST).isoformat(),
+                    {"event_type": "开锁", "操作方式": 11},
+                ),
+            ]
+            _create_mini_recorder_db(db_indoor, base_rows)
+            fpt_in = self._fpt_by_id(analyze_from_sqlite(db_indoor))
+            self.assertEqual(fpt_in["H6-05"]["status"], FPTStatus.UNTESTED.value)
+            self.assertEqual(fpt_in["H6-05"]["indoor_unlock_suppressed_count"], 0)
+            self.assertEqual(fpt_in["H6-05"]["censored_incomplete_trials"], 1)
+
+            # Negative check: false lock fallback inside the 10s tail still fails H6-05
+            db_in_fail = Path(tmp) / "indoor_tail_fail.sqlite"
+            _create_mini_recorder_db(
+                db_in_fail,
+                base_rows,
+                [("automation_triggered", t0 + 1795.0, {"entity_id": "automation.quan_wu_men_suo_dao_jia_cun_zai_dou_di"})],
+            )
+            fpt_if = self._fpt_by_id(analyze_from_sqlite(db_in_fail))
+            self.assertEqual(fpt_if["H6-05"]["status"], FPTStatus.FAIL.value)
+            self.assertEqual(fpt_if["H6-05"]["indoor_unlock_false_triggers"], 1)
+
+            # P2-2: clipping miss DB to final 6m (--hours 0.1) excludes pre-window 20m missed setback edge
+            db_miss = Path(tmp) / "miss_clip.sqlite"
+            rows_miss = _baseline_hvac_rows(t0, duration_min=40) + [
+                ("switch.zai_jia_mo_shi", t0, "on", None),
+                ("input_boolean.applejia_ting_you_ren", t0, "off", None),
+                ("input_boolean.quan_wu_you_ren", t0, "off", None),
+                ("binary_sensor.kong_diao_shuang_yuan_wu_ren_que_ren", t0, "off", None),
+            ]
+            _create_mini_recorder_db(db_miss, rows_miss)
+            fpt_full = self._fpt_by_id(analyze_from_sqlite(db_miss))
+            fpt_clip = self._fpt_by_id(analyze_from_sqlite(db_miss, hours=0.1))
+            self.assertEqual(fpt_full["H6-01"]["status"], FPTStatus.FAIL.value)
+            self.assertEqual(fpt_clip["H6-01"]["status"], FPTStatus.UNTESTED.value)
+            self.assertEqual(fpt_clip["H6-05"]["status"], FPTStatus.UNTESTED.value)
+            self.assertEqual(fpt_clip["H6-05"]["missed_away_setbacks"], [])
 
     def test_h6_all_branches_pass_when_valid_samples_present(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -932,7 +1077,8 @@ class H6CutoverAndGuardrailsTest(unittest.TestCase):
                 rows.append((cli_eid, t0 + 4201.0, "heat", {"temperature": home_c}))
 
             events = [
-                ("automation_triggered", t0 + 1678.0, {"entity_id": "automation.quan_wu_men_suo_dao_jia_cun_zai_dou_di"}),
+                ("automation_triggered", t0 + 1500.1, {"entity_id": "automation.quan_wu_men_suo_dao_jia_cun_zai_dou_di"}),
+                ("script_started", t0 + 1645.1, {"entity_id": "script.hvac_apply_home_heating"}),
                 ("script_started", t0 + 2000.0, {"entity_id": "script.hvac_apply_home_heating"}),
                 ("automation_triggered", t0 + 4200.0, {"entity_id": "automation.quan_wu_dao_jia_kong_diao_hui_fu"}),
                 ("script_started", t0 + 4200.2, {"entity_id": "script.hvac_apply_home_heating"}),
@@ -993,7 +1139,7 @@ class OfflineHoursClippingAndFOPDTTest(unittest.TestCase):
 
         def _fopdt_db(db_path: Path, mode: str) -> None:
             t0 = 1_797_300_000.0
-            dur_min = 17 if mode == "short" else 52
+            dur_min = 17 if mode == "short" else (37 if mode == "tail" else 52)
             steps = dur_min * 6
             step_k = 12  # t_step = t0 + 120s
             theta_steps = 2  # 20s
@@ -1048,15 +1194,23 @@ class OfflineHoursClippingAndFOPDTTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_dir = Path(tmp)
             db_short = tmp_dir / "fopdt_short.sqlite"
+            db_tail = tmp_dir / "fopdt_tail.sqlite"
             db_gap = tmp_dir / "fopdt_gap.sqlite"
             db_ok = tmp_dir / "fopdt_ok.sqlite"
             _fopdt_db(db_short, "short")
+            _fopdt_db(db_tail, "tail")
             _fopdt_db(db_gap, "gap")
             _fopdt_db(db_ok, "ok")
 
             f_short = analyze_from_sqlite(db_short)["lags"]["fopdt_1143_post_mixing"]
             self.assertEqual(f_short["status"], PEStatus.PE_UNEXCITED.value)
             self.assertEqual(f_short["skipped_windows"][0]["reason"], "insufficient_duration")
+
+            f_tail = analyze_from_sqlite(db_tail)["lags"]["fopdt_1143_post_mixing"]
+            self.assertEqual(f_tail["status"], PEStatus.PE_UNEXCITED.value)
+            self.assertEqual(f_tail["skipped_windows"][0]["reason"], "truncated_window")
+            self.assertTrue(f_tail["skipped_windows"][0]["truncated"])
+            self.assertLess(f_tail["skipped_windows"][0]["actual_end_offset_sec"], 2689.5)
 
             f_gap = analyze_from_sqlite(db_gap)["lags"]["fopdt_1143_post_mixing"]
             self.assertEqual(f_gap["status"], PEStatus.PE_UNEXCITED.value)
@@ -1069,6 +1223,7 @@ class OfflineHoursClippingAndFOPDTTest(unittest.TestCase):
             self.assertEqual(f_ok["skipped_windows"], [])
             step_entry = next(iter(f_ok["per_step"].values()))
             self.assertTrue(step_entry["contiguous"])
+            self.assertFalse(step_entry["truncated"])
             self.assertEqual(step_entry["n_missing_pairs"], 0)
             self.assertGreaterEqual(step_entry["actual_duration_sec"], 2500.0)
 
