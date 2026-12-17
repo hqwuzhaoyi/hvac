@@ -74,11 +74,18 @@ from tools.hvac_afdd.physics import (
 
 
 def _num_pts(dataset: AcquiredDataset, eid: str) -> list[tuple[float, float | None]]:
-    return [(s.ts, s.numeric) for s in dataset.series.get(eid, ())]
+    return [
+        (s.ts, float(s.numeric) if (s.numeric is not None and math.isfinite(s.numeric)) else None)
+        for s in dataset.series.get(eid, ())
+    ]
 
 
 def _valid_num_pts(dataset: AcquiredDataset, eid: str) -> list[tuple[float, float]]:
-    return [(s.ts, s.numeric) for s in dataset.series.get(eid, ()) if s.numeric is not None]
+    return [
+        (s.ts, float(s.numeric))
+        for s in dataset.series.get(eid, ())
+        if s.numeric is not None and math.isfinite(s.numeric)
+    ]
 
 
 def _text_pts(dataset: AcquiredDataset, eid: str) -> list[tuple[float, str]]:
@@ -104,9 +111,32 @@ def _attr_num_pts(dataset: AcquiredDataset, eid: str, attr_key: str, scale: floa
         if raw is None:
             continue
         try:
-            out.append((s.ts, float(raw) * scale))
+            val = float(raw) * scale
         except (TypeError, ValueError):
             continue
+        if math.isfinite(val):
+            out.append((s.ts, val))
+    return out
+
+
+def _raw_attr_num_pts(
+    dataset: AcquiredDataset, eid: str, attr_key: str, scale: float = 1.0
+) -> list[tuple[float, float | None]]:
+    out: list[tuple[float, float | None]] = []
+    for s in dataset.series.get(eid, ()):
+        if s.state_text in (None, "", "unavailable", "unknown"):
+            out.append((s.ts, None))
+            continue
+        raw = s.attrs.get(attr_key)
+        if raw is None:
+            out.append((s.ts, None))
+            continue
+        try:
+            val = float(raw) * scale
+        except (TypeError, ValueError):
+            out.append((s.ts, None))
+            continue
+        out.append((s.ts, val if math.isfinite(val) else None))
     return out
 
 
@@ -716,10 +746,10 @@ def _compute_zone_gain(
 
 def _load_climate_target_series(
     dataset: AcquiredDataset,
-) -> dict[str, tuple[list[float], list[float]]]:
-    out: dict[str, tuple[list[float], list[float]]] = {}
+) -> dict[str, tuple[list[float], list[float | None]]]:
+    out: dict[str, tuple[list[float], list[float | None]]] = {}
     for z in ZONES:
-        pts = _attr_num_pts(dataset, z.climate_entity_legacy, "temperature")
+        pts = _raw_attr_num_pts(dataset, z.climate_entity_legacy, "temperature")
         out[z.climate_entity_legacy] = ([p[0] for p in pts], [p[1] for p in pts])
     return out
 
@@ -782,14 +812,22 @@ def _compute_fpt_matrix(
     cycling_kpis: dict[str, Any],
 ) -> list[dict[str, Any]]:
     """Compute core FPT-01..05,07 and H6 cutover-split H6-01..05 acceptance matrix."""
-    ts_home, v_home = zip(*_text_pts(dataset, CORE_ENTITIES["home_mode_1034"])) if _text_pts(dataset, CORE_ENTITIES["home_mode_1034"]) else ((), ())
-    ts_1062, v_1062 = zip(*_valid_num_pts(dataset, CORE_ENTITIES["heating_setpoint_1062"])) if _valid_num_pts(dataset, CORE_ENTITIES["heating_setpoint_1062"]) else ((), ())
-    ts_fan, v_fan = zip(*_valid_num_pts(dataset, CORE_ENTITIES["fan_speed_1047"])) if _valid_num_pts(dataset, CORE_ENTITIES["fan_speed_1047"]) else ((), ())
-    ts_1143, v_1143 = zip(*_valid_num_pts(dataset, CORE_ENTITIES["hydronic_1143"])) if _valid_num_pts(dataset, CORE_ENTITIES["hydronic_1143"]) else ((), ())
-    ts_mode, v_mode = zip(*_text_pts(dataset, CORE_ENTITIES["run_mode_1041"])) if _text_pts(dataset, CORE_ENTITIES["run_mode_1041"]) else ((), ())
-    ts_qw, v_qw = zip(*_text_pts(dataset, CORE_ENTITIES["whole_home_presence"])) if _text_pts(dataset, CORE_ENTITIES["whole_home_presence"]) else ((), ())
-    ts_apple, v_apple = zip(*_text_pts(dataset, CORE_ENTITIES["apple_home_presence"])) if _text_pts(dataset, CORE_ENTITIES["apple_home_presence"]) else ((), ())
-    ts_dual, v_dual = zip(*_text_pts(dataset, CORE_ENTITIES["dual_away_confirmed"])) if _text_pts(dataset, CORE_ENTITIES["dual_away_confirmed"]) else ((), ())
+    pts_home = _text_pts(dataset, CORE_ENTITIES["home_mode_1034"])
+    ts_home, v_home = zip(*pts_home) if pts_home else ((), ())
+    pts_1062 = _num_pts(dataset, CORE_ENTITIES["heating_setpoint_1062"])
+    ts_1062, v_1062 = zip(*pts_1062) if pts_1062 else ((), ())
+    pts_fan = _num_pts(dataset, CORE_ENTITIES["fan_speed_1047"])
+    ts_fan, v_fan = zip(*pts_fan) if pts_fan else ((), ())
+    pts_1143 = _num_pts(dataset, CORE_ENTITIES["hydronic_1143"])
+    ts_1143, v_1143 = zip(*pts_1143) if pts_1143 else ((), ())
+    pts_mode = _text_pts(dataset, CORE_ENTITIES["run_mode_1041"])
+    ts_mode, v_mode = zip(*pts_mode) if pts_mode else ((), ())
+    pts_qw = _text_pts(dataset, CORE_ENTITIES["whole_home_presence"])
+    ts_qw, v_qw = zip(*pts_qw) if pts_qw else ((), ())
+    pts_apple = _text_pts(dataset, CORE_ENTITIES["apple_home_presence"])
+    ts_apple, v_apple = zip(*pts_apple) if pts_apple else ((), ())
+    pts_dual = _text_pts(dataset, CORE_ENTITIES["dual_away_confirmed"])
+    ts_dual, v_dual = zip(*pts_dual) if pts_dual else ((), ())
     climates = _load_climate_target_series(dataset)
 
     restart_windows: list[tuple[float, float]] = []
@@ -810,6 +848,8 @@ def _compute_fpt_matrix(
     home_censored_count = 0
     fpt03_latencies: list[float | None] = []
     fpt03_censored_count = 0
+    fpt03_missing_evidence: list[str] = []
+    fpt03_already_active: list[str] = []
     prev_st: str | None = None
     for t, st in zip(ts_home, v_home):
         if t < dataset.window_start_ts:
@@ -849,18 +889,36 @@ def _compute_fpt_matrix(
                         })
             elif st == "on":
                 idx_143 = bisect.bisect_left(ts_1143, t)
+                pre_val: float | None = v_1143[idx_143 - 1] if idx_143 > 0 else None
+                prev_val = pre_val
+                seen_low = pre_val is not None and pre_val < 0.5
                 lat_143: float | None = None
                 for k in range(idx_143, len(ts_1143)):
-                    if v_1143[k] >= 0.5:
-                        lat_143 = round(ts_1143[k] - t, 1)
+                    ts_k, val_k = ts_1143[k], v_1143[k]
+                    if val_k is not None and val_k >= 0.5 and prev_val is not None and prev_val < 0.5:
+                        lat_143 = round(ts_k - t, 1)
                         break
-                if ts_1143:
-                    if lat_143 is not None and lat_143 <= 900.0:
-                        fpt03_latencies.append(lat_143)
-                    elif (t + 900.0) > dataset.window_end_ts:
+                    if val_k is not None and val_k < 0.5:
+                        seen_low = True
+                    prev_val = val_k
+
+                if lat_143 is not None:
+                    fpt03_latencies.append(lat_143)
+                elif not seen_low:
+                    if pre_val is not None and pre_val >= 0.5:
+                        fpt03_already_active.append(format_cst(t))
+                    else:
+                        fpt03_missing_evidence.append(format_cst(t))
+                else:
+                    if (t + 900.0) > dataset.window_end_ts:
                         fpt03_censored_count += 1
                     else:
-                        fpt03_latencies.append(lat_143)
+                        end_val = _val_at(ts_1143, v_1143, t + 900.0)
+                        if end_val is not None and end_val < 0.5:
+                            fpt03_latencies.append(None)
+                        else:
+                            fpt03_missing_evidence.append(format_cst(t))
+
                 if t_chk > dataset.window_end_ts:
                     home_censored_count += 1
                 else:
@@ -1498,6 +1556,10 @@ def _compute_fpt_matrix(
             "trials": len(fpt03_latencies),
             "passed": sum(1 for ok in lat_ok_list if ok),
             "censored_incomplete_trials": fpt03_censored_count,
+            "missing_evidence_count": len(fpt03_missing_evidence),
+            "missing_evidence_cst": fpt03_missing_evidence,
+            "already_active_count": len(fpt03_already_active),
+            "already_active_cst": fpt03_already_active,
             "status": FPTStatus.UNTESTED.value if not fpt03_latencies else (FPTStatus.PASS.value if all(lat_ok_list) else FPTStatus.FAIL.value),
             "latencies_sec": fpt03_latencies,
         },

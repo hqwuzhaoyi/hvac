@@ -2305,5 +2305,230 @@ class PrecheckAndAnomaliesTest(unittest.TestCase):
         )
 
 
+class FPTLandingInvalidationAndInterlockTest(unittest.TestCase):
+    """Verify invalidation timestamps, mixed-order history, and rising-edge gating in FPT-01..03."""
+
+    @staticmethod
+    def _build_fpt_fixture(
+        t0: float,
+        *,
+        total_sec: int,
+        transitions: list[tuple[int, str]],
+        readbacks: list[tuple[str, int, str, dict[str, object] | None]],
+        hydronic: list[tuple[int, str]],
+    ) -> list[tuple[str, float, str, dict[str, object] | None]]:
+        rows: list[tuple[str, float, str, dict[str, object] | None]] = [
+            ("sensor.ji_cun_qi_1048_dai_he_yan", t0 + float(s), "0", None)
+            for s in range(0, total_sec + 1, 30)
+        ]
+        if total_sec % 30 != 0:
+            rows.append(("sensor.ji_cun_qi_1048_dai_he_yan", t0 + float(total_sec), "0", None))
+        for sec, st in transitions:
+            rows.append(("switch.zai_jia_mo_shi", t0 + float(sec), st, None))
+        for eid, sec, st, attrs in readbacks:
+            rows.append((eid, t0 + float(sec), st, attrs))
+        for sec, st in hydronic:
+            rows.append(("sensor.lian_dong_hou_xuan_yuan_zi_1143", t0 + float(sec), st, None))
+        return rows
+
+    @staticmethod
+    def _cli_precheck(db_path: Path) -> tuple[int, dict[str, object]]:
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            rc = cli_main(["--db", str(db_path), "--precheck-anomaly"])
+        return rc, json.loads(buf.getvalue().strip())
+
+    def test_invalidated_pretransition_unchanged_and_partial_invalidations(self) -> None:
+        t0 = datetime.datetime(2026, 12, 16, 12, 0, 0, tzinfo=CST).timestamp()
+        landing_eids = (
+            "number.zhi_re_gong_shui_she_ding_dian",
+            "number.xin_feng_feng_su",
+            "climate.ke_ting_heng_wen_qi",
+            "climate.zhu_wo_heng_wen_qi",
+            "climate.ci_wo_heng_wen_qi",
+            "climate.shu_fang_heng_wen_qi",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+
+            # 1) off_invalidated, on_invalidated, stale_wrong -> UNTESTED, trials=0, missing=1, exit 2
+            for name, target_st, pre_vals, hyd in (
+                ("off_invalidated", "off", (32.0, 50, 18.0, 18.0, 18.0, 18.0), []),
+                ("on_invalidated", "on", (36.0, 75, 24.0, 25.0, 26.0, 25.0), [(0, "0"), (110, "1")]),
+                ("stale_wrong", "off", (36.0, 50, 18.0, 18.0, 18.0, 18.0), []),
+            ):
+                other = "on" if target_st == "off" else "off"
+                rb: list[tuple[str, int, str, dict[str, object] | None]] = []
+                for idx, (eid, val) in enumerate(zip(landing_eids, pre_vals)):
+                    rb.append((eid, 20, str(int(val)) if idx < 2 else "heat", None if idx < 2 else {"temperature": val}))
+                    rb.append((eid, 90, "unavailable", None))
+                p = d / f"{name}.sqlite"
+                _create_mini_recorder_db(
+                    p,
+                    self._build_fpt_fixture(
+                        t0, total_sec=300, transitions=[(0, other), (100, target_st)], readbacks=rb, hydronic=hyd
+                    ),
+                )
+                rep = analyze_from_sqlite(p)
+                fpt = {x["test_id"]: x for x in rep["fpt_matrix"]}
+                tid = "FPT-01" if target_st == "off" else "FPT-02"
+                self.assertEqual(
+                    (fpt[tid]["status"], fpt[tid]["trials"], fpt[tid]["missing_evidence_count"]),
+                    (FPTStatus.UNTESTED.value, 0, 1),
+                )
+                rc, out = self._cli_precheck(p)
+                self.assertEqual(rc, 2)
+                self.assertFalse(out["trigger"])
+
+            # 2) Unchanged valid pre-transition readings remain eligible -> PASS, exit 2
+            rb_pre_ok = [
+                (eid, 20, str(int(val)) if idx < 2 else "heat", None if idx < 2 else {"temperature": val})
+                for idx, (eid, val) in enumerate(zip(landing_eids, (32.0, 50, 18.0, 18.0, 18.0, 18.0)))
+            ]
+            p_pre_ok = d / "unchanged_pre_ok.sqlite"
+            _create_mini_recorder_db(
+                p_pre_ok,
+                self._build_fpt_fixture(t0, total_sec=300, transitions=[(0, "on"), (100, "off")], readbacks=rb_pre_ok, hydronic=[]),
+            )
+            fpt_ok = {x["test_id"]: x for x in analyze_from_sqlite(p_pre_ok)["fpt_matrix"]}["FPT-01"]
+            self.assertEqual((fpt_ok["status"], fpt_ok["trials"], fpt_ok["passed"]), (FPTStatus.PASS.value, 1, 1))
+            rc_ok, _ = self._cli_precheck(p_pre_ok)
+            self.assertEqual(rc_ok, 2)
+
+            # 3) Unchanged wrong pre-transition 1062=36 -> FAIL, exit 0
+            rb_pre_bad = [
+                (eid, 20, str(int(val)) if idx < 2 else "heat", None if idx < 2 else {"temperature": val})
+                for idx, (eid, val) in enumerate(zip(landing_eids, (36.0, 50, 18.0, 18.0, 18.0, 18.0)))
+            ]
+            p_pre_bad = d / "unchanged_pre_bad.sqlite"
+            _create_mini_recorder_db(
+                p_pre_bad,
+                self._build_fpt_fixture(t0, total_sec=300, transitions=[(0, "on"), (100, "off")], readbacks=rb_pre_bad, hydronic=[]),
+            )
+            rc_bad, out_bad = self._cli_precheck(p_pre_bad)
+            self.assertEqual(rc_bad, 0)
+            self.assertEqual([a["fingerprint"] for a in out_bad["new_anomalies"]], ["fpt_fail:FPT-01:2026-12-16T12:01:40+08:00"])
+
+            # 4) Partial invalidation (5 unavailable, 1 observed wrong) -> FAIL, exit 0
+            rb_part = [(landing_eids[0], 105, "36.0", None)] + [(eid, 90, "unavailable", None) for eid in landing_eids[1:]]
+            p_part = d / "partial_wrong.sqlite"
+            _create_mini_recorder_db(
+                p_part,
+                self._build_fpt_fixture(t0, total_sec=300, transitions=[(0, "on"), (100, "off")], readbacks=rb_part, hydronic=[]),
+            )
+            fpt_part = {x["test_id"]: x for x in analyze_from_sqlite(p_part)["fpt_matrix"]}["FPT-01"]
+            self.assertEqual((fpt_part["status"], fpt_part["trials"], fpt_part["passed"]), (FPTStatus.FAIL.value, 1, 0))
+            rc_part, out_part = self._cli_precheck(p_part)
+            self.assertEqual(rc_part, 0)
+            self.assertEqual([a["fingerprint"] for a in out_part["new_anomalies"]], ["fpt_fail:FPT-01:2026-12-16T12:01:40+08:00"])
+
+    def test_mixed_order_both_directions_and_both_orderings(self) -> None:
+        t0 = datetime.datetime(2026, 12, 16, 12, 0, 0, tzinfo=CST).timestamp()
+        landing_eids = (
+            "number.zhi_re_gong_shui_she_ding_dian",
+            "number.xin_feng_feng_su",
+            "climate.ke_ting_heng_wen_qi",
+            "climate.zhu_wo_heng_wen_qi",
+            "climate.ci_wo_heng_wen_qi",
+            "climate.shu_fang_heng_wen_qi",
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            for target_st in ("off", "on"):
+                other = "on" if target_st == "off" else "off"
+                tid = "FPT-01" if target_st == "off" else "FPT-02"
+                opp_tid = "FPT-02" if target_st == "off" else "FPT-01"
+                good_vals = (36.0, 75, 24.0, 25.0, 26.0, 25.0) if target_st == "on" else (32.0, 50, 18.0, 18.0, 18.0, 18.0)
+                bad_vals = (36.0, 75, 24.0, 25.0, 25.0, 25.0) if target_st == "on" else (32.0, 50, 18.0, 18.0, 25.0, 18.0)
+                hyd = [(0, "0"), (110, "1"), (300, "0"), (510, "1")] if target_st == "on" else []
+
+                for mode in ("missing_then_pass", "missing_then_fail", "pass_then_missing", "fail_then_missing"):
+                    is_pass = mode.endswith("pass") or mode.startswith("pass")
+                    vals = good_vals if is_pass else bad_vals
+                    first_sample = mode.startswith(("pass", "fail"))
+                    rb: list[tuple[str, int, str, dict[str, object] | None]] = []
+                    for idx, (eid, val) in enumerate(zip(landing_eids, vals)):
+                        t_rb = 110 if first_sample else 510
+                        rb.append((eid, t_rb, str(int(val)) if idx < 2 else "heat", None if idx < 2 else {"temperature": val}))
+                        if first_sample:
+                            rb.append((eid, 270, "unavailable", None))
+                    p = d / f"{target_st}_{mode}.sqlite"
+                    _create_mini_recorder_db(
+                        p,
+                        self._build_fpt_fixture(
+                            t0,
+                            total_sec=1200,
+                            transitions=[(0, other), (100, target_st), (300, other), (500, target_st)],
+                            readbacks=rb,
+                            hydronic=hyd,
+                        ),
+                    )
+                    rep = analyze_from_sqlite(p)
+                    fpt = {x["test_id"]: x for x in rep["fpt_matrix"]}
+                    expected_st = FPTStatus.PASS.value if is_pass else FPTStatus.FAIL.value
+                    expected_passed = 1 if is_pass else 0
+                    self.assertEqual(
+                        (fpt[tid]["status"], fpt[tid]["trials"], fpt[tid]["passed"], fpt[tid]["missing_evidence_count"]),
+                        (expected_st, 1, expected_passed, 1),
+                        msg=f"{target_st}_{mode}",
+                    )
+                    self.assertEqual(
+                        (fpt[opp_tid]["status"], fpt[opp_tid]["trials"], fpt[opp_tid]["missing_evidence_count"]),
+                        (FPTStatus.UNTESTED.value, 0, 1),
+                        msg=f"{target_st}_{mode} opp",
+                    )
+                    rc, out = self._cli_precheck(p)
+                    if is_pass:
+                        self.assertEqual(rc, 2)
+                        self.assertFalse(out["trigger"])
+                    else:
+                        self.assertEqual(rc, 0)
+                        self.assertEqual(len(out["new_anomalies"]), 1)
+                        expected_ts = "2026-12-16T12:01:40+08:00" if first_sample else "2026-12-16T12:08:20+08:00"
+                        self.assertEqual(out["new_anomalies"][0]["fingerprint"], f"fpt_fail:{tid}:{expected_ts}")
+
+    def test_fpt03_genuine_rising_edge_and_invalidation_cases(self) -> None:
+        t0 = datetime.datetime(2026, 12, 16, 12, 0, 0, tzinfo=CST).timestamp()
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            cases = [
+                ("on_alreadyon", 300, [(0, "1"), (110, "1.0")], FPTStatus.UNTESTED.value, 0, 0, 0, 0, 1, [], 2),
+                ("on_rise_10s", 300, [(0, "0"), (110, "1")], FPTStatus.PASS.value, 1, 1, 0, 0, 0, [10.0], 2),
+                ("on_late_901s", 1200, [(0, "0"), (1001, "1")], FPTStatus.FAIL.value, 1, 0, 0, 0, 0, [901.0], 0),
+                ("interlock899", 999, [(0, "0")], FPTStatus.UNTESTED.value, 0, 0, 1, 0, 0, [], 2),
+                ("interlock900", 1000, [(0, "0")], FPTStatus.FAIL.value, 1, 0, 0, 0, 0, [None], 0),
+                ("on_noedge", 1200, [], FPTStatus.UNTESTED.value, 0, 0, 0, 1, 0, [], 2),
+                ("on_unavail_deadline", 1200, [(0, "0"), (200, "unavailable")], FPTStatus.UNTESTED.value, 0, 0, 0, 1, 0, [], 2),
+                ("on_unavail_masked_rise", 1200, [(0, "0"), (105, "unavailable"), (120, "1")], FPTStatus.UNTESTED.value, 0, 0, 0, 1, 0, [], 2),
+            ]
+            for name, total_sec, hyd, st, tr, pas, cen, mis, act, lats, exp_rc in cases:
+                p = d / f"{name}.sqlite"
+                _create_mini_recorder_db(
+                    p,
+                    self._build_fpt_fixture(
+                        t0, total_sec=total_sec, transitions=[(0, "off"), (100, "on")], readbacks=[], hydronic=hyd
+                    ),
+                )
+                rep = analyze_from_sqlite(p)
+                fpt3 = {x["test_id"]: x for x in rep["fpt_matrix"]}["FPT-03"]
+                self.assertEqual(
+                    (
+                        fpt3["status"],
+                        fpt3["trials"],
+                        fpt3["passed"],
+                        fpt3["censored_incomplete_trials"],
+                        fpt3["missing_evidence_count"],
+                        fpt3["already_active_count"],
+                        fpt3["latencies_sec"],
+                    ),
+                    (st, tr, pas, cen, mis, act, lats),
+                    msg=name,
+                )
+                rc, out = self._cli_precheck(p)
+                self.assertEqual(rc, exp_rc, msg=name)
+                if exp_rc == 0:
+                    self.assertEqual(out["new_anomalies"][0]["fingerprint"], "fpt_fail:FPT-03:failed_1/1")
+
+
 if __name__ == "__main__":
     unittest.main()
