@@ -2313,9 +2313,10 @@ class FPTLandingInvalidationAndInterlockTest(unittest.TestCase):
         t0: float,
         *,
         total_sec: int,
-        transitions: list[tuple[int, str]],
-        readbacks: list[tuple[str, int, str, dict[str, object] | None]],
-        hydronic: list[tuple[int, str]],
+        transitions: list[tuple[float, str]],
+        readbacks: list[tuple[str, float, str, dict[str, object] | None]],
+        hydronic: list[tuple[float, str]],
+        extra_rows: list[tuple[str, float, str, dict[str, object] | None]] = (),
     ) -> list[tuple[str, float, str, dict[str, object] | None]]:
         rows: list[tuple[str, float, str, dict[str, object] | None]] = [
             ("sensor.ji_cun_qi_1048_dai_he_yan", t0 + float(s), "0", None)
@@ -2329,6 +2330,8 @@ class FPTLandingInvalidationAndInterlockTest(unittest.TestCase):
             rows.append((eid, t0 + float(sec), st, attrs))
         for sec, st in hydronic:
             rows.append(("sensor.lian_dong_hou_xuan_yuan_zi_1143", t0 + float(sec), st, None))
+        for eid, sec, st, attrs in extra_rows:
+            rows.append((eid, t0 + float(sec), st, attrs))
         return rows
 
     @staticmethod
@@ -2528,6 +2531,429 @@ class FPTLandingInvalidationAndInterlockTest(unittest.TestCase):
                 self.assertEqual(rc, exp_rc, msg=name)
                 if exp_rc == 0:
                     self.assertEqual(out["new_anomalies"][0]["fingerprint"], "fpt_fail:FPT-03:failed_1/1")
+
+    def test_fpt03_deadline_first_subsecond_and_cycle_isolation(self) -> None:
+        t0 = datetime.datetime(2026, 12, 16, 12, 0, 0, tzinfo=CST).timestamp()
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            cases: list[tuple[str, list[tuple[float, str]], list[tuple[float, str]], str, int, int, int, int, list[float | None], int, str | None]] = [
+                (
+                    "high_later",
+                    [(0, "off"), (100, "on")],
+                    [(0, "1"), (110, "1.0"), (1400, "0"), (1410, "1")],
+                    FPTStatus.UNTESTED.value,
+                    0,
+                    0,
+                    0,
+                    1,
+                    [],
+                    2,
+                    None,
+                ),
+                (
+                    "high_falls",
+                    [(0, "off"), (100, "on")],
+                    [(0, "1"), (110, "1.0"), (1400, "0")],
+                    FPTStatus.UNTESTED.value,
+                    0,
+                    0,
+                    0,
+                    1,
+                    [],
+                    2,
+                    None,
+                ),
+                (
+                    "gap_later",
+                    [(0, "off"), (100, "on")],
+                    [(0, "0"), (105, "unavailable"), (1400, "0"), (1410, "1")],
+                    FPTStatus.UNTESTED.value,
+                    0,
+                    0,
+                    1,
+                    0,
+                    [],
+                    2,
+                    None,
+                ),
+                (
+                    "gap_newrise",
+                    [(0, "off"), (100, "on")],
+                    [(0, "0"), (105, "unknown"), (120, "1"), (200, "0"), (210, "1")],
+                    FPTStatus.PASS.value,
+                    1,
+                    1,
+                    0,
+                    0,
+                    [110.0],
+                    2,
+                    None,
+                ),
+                (
+                    "exact_900",
+                    [(0, "off"), (100, "on")],
+                    [(0, "0"), (1000.0, "1")],
+                    FPTStatus.PASS.value,
+                    1,
+                    1,
+                    0,
+                    0,
+                    [900.0],
+                    2,
+                    None,
+                ),
+                (
+                    "fraction_900_04",
+                    [(0, "off"), (100, "on")],
+                    [(0, "0"), (1000.04, "1")],
+                    FPTStatus.FAIL.value,
+                    1,
+                    0,
+                    0,
+                    0,
+                    [900.04],
+                    0,
+                    "fpt_fail:FPT-03:failed_1/1",
+                ),
+                (
+                    "on_late_901",
+                    [(0, "off"), (100, "on")],
+                    [(0, "0"), (1001.0, "1")],
+                    FPTStatus.FAIL.value,
+                    1,
+                    0,
+                    0,
+                    0,
+                    [901.0],
+                    0,
+                    "fpt_fail:FPT-03:failed_1/1",
+                ),
+                (
+                    "miss_does_not_borrow_next_cycle",
+                    [(0, "off"), (100, "on"), (1200, "off"), (1300, "on")],
+                    [(0, "0"), (1310, "1")],
+                    FPTStatus.FAIL.value,
+                    2,
+                    1,
+                    0,
+                    0,
+                    [None, 10.0],
+                    0,
+                    "fpt_fail:FPT-03:failed_1/2",
+                ),
+            ]
+            for name, trans, hyd, st, tr, pas, mis, act, lats, exp_rc, exp_fp in cases:
+                p = d / f"{name}.sqlite"
+                _create_mini_recorder_db(
+                    p,
+                    self._build_fpt_fixture(t0, total_sec=2100, transitions=trans, readbacks=[], hydronic=hyd),
+                )
+                rep = analyze_from_sqlite(p)
+                fpt3 = {x["test_id"]: x for x in rep["fpt_matrix"]}["FPT-03"]
+                self.assertEqual(
+                    (
+                        fpt3["status"],
+                        fpt3["trials"],
+                        fpt3["passed"],
+                        fpt3["missing_evidence_count"],
+                        fpt3["already_active_count"],
+                        fpt3["latencies_sec"],
+                    ),
+                    (st, tr, pas, mis, act, lats),
+                    msg=name,
+                )
+                rc, out = self._cli_precheck(p)
+                self.assertEqual(rc, exp_rc, msg=name)
+                if exp_fp is not None:
+                    self.assertEqual([a["fingerprint"] for a in out["new_anomalies"]], [exp_fp], msg=name)
+                else:
+                    self.assertFalse(out["trigger"], msg=name)
+
+    def test_h6_missing_landing_telemetry_controls_and_negative_faults(self) -> None:
+        t0 = H6_CUTOVER_TS + 3600.0
+        landing_eids = (
+            "number.zhi_re_gong_shui_she_ding_dian",
+            "number.xin_feng_feng_su",
+            "climate.ke_ting_heng_wen_qi",
+            "climate.zhu_wo_heng_wen_qi",
+            "climate.ci_wo_heng_wen_qi",
+            "climate.shu_fang_heng_wen_qi",
+        )
+        away_vals = (32.0, 50, 18.0, 18.0, 18.0, 18.0)
+        home_vals = (36.0, 75, 24.0, 25.0, 26.0, 25.0)
+
+        def _rb(vals: tuple[float, ...], sec: float) -> list[tuple[str, float, str, dict[str, object] | None]]:
+            return [
+                (eid, sec, str(int(val)) if idx < 2 else "heat", None if idx < 2 else {"temperature": val})
+                for idx, (eid, val) in enumerate(zip(landing_eids, vals))
+            ]
+
+        def _unavail(sec: float, *, count: int = 6, state: str = "unavailable") -> list[tuple[str, float, str, dict[str, object] | None]]:
+            return [(eid, sec, state, None) for eid in landing_eids[:count]]
+
+        def _warn_ev(sec: float) -> list[tuple[str, float, dict[str, object] | None]]:
+            return [(
+                "call_service",
+                t0 + sec,
+                {
+                    "domain": "system_log",
+                    "service": "write",
+                    "service_data": {"logger": "hvac_presence_automation", "message": "fault"},
+                },
+            )]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+
+            # --- Path 1: H6-01 (20m dual-source away) ---
+            def _run_h6_01(
+                name: str,
+                *,
+                hm_off: bool = True,
+                hm_unavail: bool = False,
+                rb: list[tuple[str, float, str, dict[str, object] | None]] = (),
+                events: list[tuple[str, float, dict[str, object] | None]] = (),
+            ) -> tuple[dict[str, dict[str, object]], int, dict[str, object]]:
+                trans: list[tuple[float, str]] = [(0, "on")]
+                if hm_off:
+                    trans.append((1202, "off"))
+                if hm_unavail:
+                    trans.append((1220, "unavailable"))
+                extra: list[tuple[str, float, str, dict[str, object] | None]] = [
+                    ("select.yun_xing_mo_shi", 0, "制热", None),
+                    ("input_boolean.applejia_ting_you_ren", 0, "off", None),
+                    ("input_boolean.quan_wu_you_ren", 0, "off", None),
+                    *rb,
+                ]
+                p = d / f"h6_01_{name}.sqlite"
+                _create_mini_recorder_db(
+                    p,
+                    self._build_fpt_fixture(t0, total_sec=2100, transitions=trans, readbacks=[], hydronic=[], extra_rows=extra),
+                    events,
+                )
+                rep = analyze_from_sqlite(p)
+                rc, out = self._cli_precheck(p)
+                return {x["test_id"]: x for x in rep["fpt_matrix"]}, rc, out
+
+            fpt_ok, rc_ok, _ = _run_h6_01("pass", rb=_rb(away_vals, 1210))
+            self.assertEqual((fpt_ok["H6-01"]["status"], fpt_ok["H6-05"]["status"], rc_ok), ("PASS", "PASS", 2))
+
+            for inv_name, hm_unavail in (("unavail_rb", False), ("unavail_rb_and_hm", True)):
+                fpt_inv, rc_inv, out_inv = _run_h6_01(
+                    inv_name, hm_unavail=hm_unavail, rb=_rb(away_vals, 1210) + _unavail(1220)
+                )
+                self.assertEqual(
+                    (
+                        fpt_inv["H6-01"]["status"],
+                        fpt_inv["H6-01"]["trials"],
+                        fpt_inv["H6-01"]["missing_evidence_count"],
+                        fpt_inv["H6-05"]["status"],
+                        fpt_inv["H6-05"]["missed_away_setbacks"],
+                        rc_inv,
+                        out_inv["trigger"],
+                    ),
+                    ("UNTESTED", 0, 1, "UNTESTED", [], 2, False),
+                    msg=inv_name,
+                )
+
+            for bad_name, hm_off, rb, evs in (
+                ("wrong_rb", True, _rb((36.0, 50, 18.0, 18.0, 18.0, 18.0), 1210), []),
+                ("missed_hm", False, _rb(away_vals, 1210) + _unavail(1220), []),
+                ("warn", True, _rb(away_vals, 1210) + _unavail(1220), _warn_ev(1230)),
+                ("partial_unavail", True, _rb(away_vals, 1210) + _unavail(1220, count=5), []),
+            ):
+                fpt_b, rc_b, out_b = _run_h6_01(bad_name, hm_off=hm_off, rb=rb, events=evs)
+                self.assertEqual((fpt_b["H6-01"]["status"], fpt_b["H6-05"]["status"], rc_b), ("FAIL", "FAIL", 0), msg=bad_name)
+                self.assertTrue(any(a["fingerprint"].startswith("fpt_fail:H6-01:") for a in out_b["new_anomalies"]), msg=bad_name)
+
+            # --- Path 2: H6-02 (30m post-home-heating guard catch-up) ---
+            def _run_h6_02(
+                name: str,
+                *,
+                hm_off: bool = True,
+                rb: list[tuple[str, float, str, dict[str, object] | None]] = (),
+            ) -> tuple[dict[str, dict[str, object]], int, dict[str, object]]:
+                trans: list[tuple[float, str]] = [(0, "on")] + ([(1802, "off")] if hm_off else [])
+                extra: list[tuple[str, float, str, dict[str, object] | None]] = [
+                    ("select.yun_xing_mo_shi", 0, "制热", None),
+                    ("input_boolean.applejia_ting_you_ren", 0, "off", None),
+                    ("input_boolean.quan_wu_you_ren", 0, "off", None),
+                    *rb,
+                ]
+                events = [("script_started", t0, {"entity_id": "script.hvac_apply_home_heating"})]
+                p = d / f"h6_02_{name}.sqlite"
+                _create_mini_recorder_db(
+                    p,
+                    self._build_fpt_fixture(t0, total_sec=2100, transitions=trans, readbacks=[], hydronic=[], extra_rows=extra),
+                    events,
+                )
+                rep = analyze_from_sqlite(p)
+                rc, out = self._cli_precheck(p)
+                return {x["test_id"]: x for x in rep["fpt_matrix"]}, rc, out
+
+            fpt_g_ok, rc_g_ok, _ = _run_h6_02("pass", rb=_rb(away_vals, 1810))
+            self.assertEqual((fpt_g_ok["H6-02"]["status"], fpt_g_ok["H6-05"]["status"], rc_g_ok), ("PASS", "PASS", 2))
+
+            fpt_g_inv, rc_g_inv, out_g_inv = _run_h6_02("unavail", rb=_rb(away_vals, 1810) + _unavail(1820))
+            self.assertEqual(
+                (
+                    fpt_g_inv["H6-02"]["status"],
+                    fpt_g_inv["H6-02"]["trials"],
+                    fpt_g_inv["H6-02"]["missing_evidence_count"],
+                    fpt_g_inv["H6-05"]["status"],
+                    fpt_g_inv["H6-05"]["missed_away_setbacks"],
+                    rc_g_inv,
+                    out_g_inv["trigger"],
+                ),
+                ("UNTESTED", 0, 1, "UNTESTED", [], 2, False),
+            )
+
+            for bad_name, hm_off, rb in (
+                ("missed_hm", False, _rb(away_vals, 1810) + _unavail(1820)),
+                ("partial_unavail", True, _rb(away_vals, 1810) + _unavail(1820, count=5)),
+            ):
+                fpt_gb, rc_gb, out_gb = _run_h6_02(bad_name, hm_off=hm_off, rb=rb)
+                self.assertEqual((fpt_gb["H6-02"]["status"], fpt_gb["H6-05"]["status"], rc_gb), ("FAIL", "FAIL", 0), msg=bad_name)
+                self.assertTrue(any(a["fingerprint"].startswith("fpt_fail:H6-02:") for a in out_gb["new_anomalies"]), msg=bad_name)
+
+            # --- Path 3: H6-03 (Apple off->on recovery) ---
+            def _run_h6_03(
+                name: str,
+                *,
+                hm_on: bool = True,
+                rb: list[tuple[str, float, str, dict[str, object] | None]] = (),
+                events: list[tuple[str, float, dict[str, object] | None]] = (),
+            ) -> tuple[dict[str, dict[str, object]], int, dict[str, object]]:
+                trans: list[tuple[float, str]] = [(0, "off")] + ([(102, "on")] if hm_on else [])
+                extra: list[tuple[str, float, str, dict[str, object] | None]] = [
+                    ("select.yun_xing_mo_shi", 0, "制热", None),
+                    ("input_boolean.applejia_ting_you_ren", 0, "off", None),
+                    ("input_boolean.applejia_ting_you_ren", 100, "on", None),
+                    *rb,
+                ]
+                p = d / f"h6_03_{name}.sqlite"
+                _create_mini_recorder_db(
+                    p,
+                    self._build_fpt_fixture(
+                        t0, total_sec=1200, transitions=trans, readbacks=[], hydronic=[(0, "0"), (110, "1")], extra_rows=extra
+                    ),
+                    events,
+                )
+                rep = analyze_from_sqlite(p)
+                rc, out = self._cli_precheck(p)
+                return {x["test_id"]: x for x in rep["fpt_matrix"]}, rc, out
+
+            hh_ev = [("script_started", t0 + 101.0, {"entity_id": "script.hvac_apply_home_heating"})]
+            fpt_a_ok, rc_a_ok, _ = _run_h6_03("pass", rb=_rb(home_vals, 110), events=hh_ev)
+            self.assertEqual((fpt_a_ok["H6-03"]["status"], rc_a_ok), ("PASS", 2))
+
+            fpt_a_inv, rc_a_inv, out_a_inv = _run_h6_03("unavail", rb=_rb(home_vals, 110) + _unavail(120), events=hh_ev)
+            self.assertEqual(
+                (
+                    fpt_a_inv["H6-03"]["status"],
+                    fpt_a_inv["H6-03"]["trials"],
+                    fpt_a_inv["H6-03"]["missing_evidence_count"],
+                    rc_a_inv,
+                    out_a_inv["trigger"],
+                ),
+                ("UNTESTED", 0, 1, 2, False),
+            )
+
+            rewrite_ev = [(
+                "call_service",
+                t0 + 160.0,
+                {"domain": "number", "service": "set_value", "service_data": {"entity_id": "number.xin_feng_feng_su"}},
+            )]
+            for bad_name, hm_on, rb, evs in (
+                ("no_script", True, _rb(home_vals, 110) + _unavail(120), []),
+                ("rewrite_60s", True, _rb(home_vals, 110) + _unavail(120), hh_ev + rewrite_ev),
+                ("warn", True, _rb(home_vals, 110) + _unavail(120), hh_ev + _warn_ev(130)),
+                ("missed_hm", False, _rb(home_vals, 110) + _unavail(120), hh_ev),
+                ("partial_unavail", True, _rb(home_vals, 110) + _unavail(120, count=5), hh_ev),
+            ):
+                fpt_ab, rc_ab, out_ab = _run_h6_03(bad_name, hm_on=hm_on, rb=rb, events=evs)
+                self.assertEqual((fpt_ab["H6-03"]["status"], rc_ab), ("FAIL", 0), msg=bad_name)
+                self.assertTrue(any(a["fingerprint"].startswith("fpt_fail:H6-03:") for a in out_ab["new_anomalies"]), msg=bad_name)
+
+            # --- Path 4: H6-04 (away exterior lock fallback) ---
+            def _run_h6_04(
+                name: str,
+                *,
+                hm_on: bool = True,
+                with_script: bool = True,
+                rb: list[tuple[str, float, str, dict[str, object] | None]] = (),
+                extra_evs: list[tuple[str, float, dict[str, object] | None]] = (),
+            ) -> tuple[dict[str, dict[str, object]], int, dict[str, object]]:
+                unlock_sec = 300.0
+                trans: list[tuple[float, str]] = [(0, "off")] + ([(440, "on")] if hm_on else [])
+                lock_pre_iso = datetime.datetime.fromtimestamp(t0 + 60.0, CST).isoformat()
+                lock_iso = datetime.datetime.fromtimestamp(t0 + unlock_sec, CST).isoformat()
+                extra: list[tuple[str, float, str, dict[str, object] | None]] = [
+                    ("select.yun_xing_mo_shi", 0, "制热", None),
+                    ("input_boolean.applejia_ting_you_ren", 0, "off", None),
+                    ("input_boolean.quan_wu_you_ren", 0, "off", None),
+                    ("binary_sensor.xiaomi_cn_820720333_p1_occupancy_status_p_2_1", 0, "off", None),
+                    ("binary_sensor.linp_cn_1009370131_hb01_occupancy_status_p_2_1", 0, "off", None),
+                    ("event.loock_cn_1034598629_t1_lock_opened_e_2_1", 60, lock_pre_iso, {"event_type": "开锁", "操作方式": 1}),
+                    ("event.loock_cn_1034598629_t1_lock_opened_e_2_1", unlock_sec, lock_iso, {"event_type": "开锁", "操作方式": 1}),
+                    ("binary_sensor.xiaomi_cn_820720333_p1_occupancy_status_p_2_1", unlock_sec + 15.0, "on", None),
+                    ("binary_sensor.linp_cn_1009370131_hb01_occupancy_status_p_2_1", unlock_sec + 45.0, "on", None),
+                    ("input_boolean.quan_wu_you_ren", unlock_sec + 15.0, "on", None),
+                    *rb,
+                ]
+                evs: list[tuple[str, float, dict[str, object] | None]] = [
+                    ("automation_triggered", t0 + unlock_sec + 0.1, {"entity_id": "automation.quan_wu_men_suo_dao_jia_cun_zai_dou_di"}),
+                    *extra_evs,
+                ]
+                if with_script:
+                    evs.append(("script_started", t0 + unlock_sec + 135.5, {"entity_id": "script.hvac_apply_home_heating"}))
+                p = d / f"h6_04_{name}.sqlite"
+                _create_mini_recorder_db(
+                    p,
+                    self._build_fpt_fixture(
+                        t0, total_sec=1200, transitions=trans, readbacks=[], hydronic=[(0, "0"), (460, "1")], extra_rows=extra
+                    ),
+                    evs,
+                )
+                rep = analyze_from_sqlite(p)
+                rc, out = self._cli_precheck(p)
+                return {x["test_id"]: x for x in rep["fpt_matrix"]}, rc, out
+
+            fpt_l_ok, rc_l_ok, out_l_ok = _run_h6_04("pass", rb=_rb(home_vals, 440))
+            self.assertEqual((fpt_l_ok["H6-04"]["status"], rc_l_ok, out_l_ok["trigger"]), ("PASS", 2, False))
+
+            fpt_l_inv, rc_l_inv, out_l_inv = _run_h6_04("unavail", rb=_rb(home_vals, 440) + _unavail(450, state="unknown"))
+            self.assertEqual(
+                (
+                    fpt_l_inv["H6-04"]["status"],
+                    fpt_l_inv["H6-04"]["trials"],
+                    fpt_l_inv["H6-04"]["missing_evidence_count"],
+                    rc_l_inv,
+                    out_l_inv["trigger"],
+                ),
+                ("UNTESTED", 0, 1, 2, False),
+            )
+            self.assertEqual(
+                (
+                    len(fpt_l_inv["H6-04"]["insufficient_evidence_unlocks"]),
+                    fpt_l_inv["H6-04"]["insufficient_evidence_unlocks"][0]["reason"],
+                    fpt_l_inv["H6-04"]["insufficient_evidence_unlocks"][0]["automation_started"],
+                    fpt_l_inv["H6-04"]["insufficient_evidence_unlocks"][0]["heating_executed"],
+                    fpt_l_inv["H6-04"]["insufficient_evidence_unlocks"][0]["home_mode_post"],
+                ),
+                (1, "missing_landing_telemetry", True, True, "on"),
+            )
+
+            for bad_name, hm_on, with_script, rb, evs in (
+                ("wrong_rb", True, True, _rb(away_vals, 440), []),
+                ("no_script", True, False, _rb(home_vals, 440) + _unavail(450, state="unknown"), []),
+                ("missed_hm", False, True, _rb(home_vals, 440) + _unavail(450, state="unknown"), []),
+                ("warn", True, True, _rb(home_vals, 440) + _unavail(450, state="unknown"), _warn_ev(460)),
+                ("partial_unavail", True, True, _rb(home_vals, 440) + _unavail(450, count=5, state="unknown"), []),
+            ):
+                fpt_lb, rc_lb, out_lb = _run_h6_04(bad_name, hm_on=hm_on, with_script=with_script, rb=rb, extra_evs=evs)
+                self.assertEqual((fpt_lb["H6-04"]["status"], rc_lb), ("FAIL", 0), msg=bad_name)
+                self.assertTrue(any(a["fingerprint"].startswith("fpt_fail:H6-04:") for a in out_lb["new_anomalies"]), msg=bad_name)
 
 
 if __name__ == "__main__":

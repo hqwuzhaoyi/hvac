@@ -96,6 +96,27 @@ def _text_pts(dataset: AcquiredDataset, eid: str) -> list[tuple[float, str]]:
     ]
 
 
+def _nullable_text_pts(dataset: AcquiredDataset, eid: str) -> list[tuple[float, str | None]]:
+    return [
+        (
+            s.ts,
+            None if s.state_text in (None, "", "unavailable", "unknown") else s.state_text,
+        )
+        for s in dataset.series.get(eid, ())
+    ]
+
+
+def _format_fpt03_late_latency(raw_late_lat: float) -> float:
+    rounded_1 = round(raw_late_lat, 1)
+    if rounded_1 > 900.0:
+        return rounded_1
+    for nd in (2, 3, 4):
+        cand = round(raw_late_lat, nd)
+        if cand > 900.0:
+            return cand
+    return raw_late_lat
+
+
 def _raw_state_pts(dataset: AcquiredDataset, eid: str) -> list[tuple[float, str]]:
     return [
         (s.ts, s.state_text)
@@ -814,6 +835,8 @@ def _compute_fpt_matrix(
     """Compute core FPT-01..05,07 and H6 cutover-split H6-01..05 acceptance matrix."""
     pts_home = _text_pts(dataset, CORE_ENTITIES["home_mode_1034"])
     ts_home, v_home = zip(*pts_home) if pts_home else ((), ())
+    pts_home_raw = _nullable_text_pts(dataset, CORE_ENTITIES["home_mode_1034"])
+    ts_home_raw, v_home_raw = zip(*pts_home_raw) if pts_home_raw else ((), ())
     pts_1062 = _num_pts(dataset, CORE_ENTITIES["heating_setpoint_1062"])
     ts_1062, v_1062 = zip(*pts_1062) if pts_1062 else ((), ())
     pts_fan = _num_pts(dataset, CORE_ENTITIES["fan_speed_1047"])
@@ -846,12 +869,12 @@ def _compute_fpt_matrix(
     home_missing_evidence: list[str] = []
     away_censored_count = 0
     home_censored_count = 0
-    fpt03_latencies: list[float | None] = []
+    fpt03_trials: list[tuple[float | None, bool]] = []
     fpt03_censored_count = 0
     fpt03_missing_evidence: list[str] = []
     fpt03_already_active: list[str] = []
     prev_st: str | None = None
-    for t, st in zip(ts_home, v_home):
+    for i_home, (t, st) in enumerate(zip(ts_home, v_home)):
         if t < dataset.window_start_ts:
             prev_st = st
             continue
@@ -888,36 +911,54 @@ def _compute_fpt_matrix(
                             "rooms": room_tgts,
                         })
             elif st == "on":
+                t_deadline = t + 900.0
                 idx_143 = bisect.bisect_left(ts_1143, t)
+                k_after = bisect.bisect_right(ts_1143, t_deadline)
                 pre_val: float | None = v_1143[idx_143 - 1] if idx_143 > 0 else None
                 prev_val = pre_val
-                seen_low = pre_val is not None and pre_val < 0.5
-                lat_143: float | None = None
-                for k in range(idx_143, len(ts_1143)):
+                seen_low_in_window = pre_val is not None and pre_val < 0.5
+                raw_lat_in_window: float | None = None
+                for k in range(idx_143, k_after):
                     ts_k, val_k = ts_1143[k], v_1143[k]
                     if val_k is not None and val_k >= 0.5 and prev_val is not None and prev_val < 0.5:
-                        lat_143 = round(ts_k - t, 1)
+                        raw_lat_in_window = ts_k - t
                         break
                     if val_k is not None and val_k < 0.5:
-                        seen_low = True
+                        seen_low_in_window = True
                     prev_val = val_k
 
-                if lat_143 is not None:
-                    fpt03_latencies.append(lat_143)
-                elif not seen_low:
+                lat_143: float | None = None
+                if raw_lat_in_window is not None:
+                    lat_143 = round(raw_lat_in_window, 1)
+                    fpt03_trials.append((lat_143, True))
+                elif not seen_low_in_window:
                     if pre_val is not None and pre_val >= 0.5:
                         fpt03_already_active.append(format_cst(t))
                     else:
                         fpt03_missing_evidence.append(format_cst(t))
                 else:
-                    if (t + 900.0) > dataset.window_end_ts:
+                    if t_deadline > dataset.window_end_ts:
                         fpt03_censored_count += 1
                     else:
-                        end_val = _val_at(ts_1143, v_1143, t + 900.0)
-                        if end_val is not None and end_val < 0.5:
-                            fpt03_latencies.append(None)
-                        else:
+                        end_val = _val_at(ts_1143, v_1143, t_deadline)
+                        if end_val is None or end_val >= 0.5:
                             fpt03_missing_evidence.append(format_cst(t))
+                        else:
+                            next_off_ts: float | None = None
+                            for j_home in range(i_home + 1, len(ts_home)):
+                                if v_home[j_home] == "off":
+                                    next_off_ts = ts_home[j_home]
+                                    break
+                            prev_late: float | None = end_val
+                            for k in range(k_after, len(ts_1143)):
+                                ts_k, val_k = ts_1143[k], v_1143[k]
+                                if next_off_ts is not None and ts_k >= next_off_ts:
+                                    break
+                                if val_k is not None and val_k >= 0.5 and prev_late is not None and prev_late < 0.5:
+                                    lat_143 = _format_fpt03_late_latency(ts_k - t)
+                                    break
+                                prev_late = val_k
+                            fpt03_trials.append((lat_143, False))
 
                 if t_chk > dataset.window_end_ts:
                     home_censored_count += 1
@@ -972,13 +1013,21 @@ def _compute_fpt_matrix(
         mode = _val_at(ts_mode, v_mode, t)
         return mode in ("制热", "2", None)
 
-    def _verify_away_landing(t: float) -> dict[str, Any]:
+    def _verify_away_landing(t: float) -> dict[str, Any] | None:
         t_chk = t + 90.0
-        hm = _val_at(ts_home, v_home, t_chk)
+        hm = _val_at(ts_home_raw, v_home_raw, t_chk)
         s_1062 = _val_at(ts_1062, v_1062, t_chk)
         s_fan = _val_at(ts_fan, v_fan, t_chk)
         rooms = {z.climate_entity_legacy: _val_at(*climates[z.climate_entity_legacy], t_chk) for z in ZONES}
         warns = _extract_hvac_presence_warnings(dataset.events, t, t + 120.0)
+        readbacks = (
+            s_1062,
+            s_fan,
+            *(rooms[z.climate_entity_legacy] for z in ZONES),
+        )
+        independent_fault = (hm is not None and hm != "off") or len(warns) > 0
+        if not independent_fault and not any(v is not None for v in readbacks):
+            return None
         ok = (
             hm == "off"
             and s_1062 == 32.0
@@ -1149,6 +1198,10 @@ def _compute_fpt_matrix(
 
     h6_01_trials: list[dict[str, Any]] = []
     h6_02_trials: list[dict[str, Any]] = []
+    h6_01_missing_evidence: list[str] = []
+    h6_02_missing_evidence: list[str] = []
+    h6_03_missing_evidence: list[str] = []
+    h6_04_missing_evidence: list[str] = []
     already_away_dual_rearm_intercepted: list[str] = []
     already_away_duplicate_setbacks: list[str] = []
     missed_away_setbacks: list[str] = []
@@ -1192,9 +1245,12 @@ def _compute_fpt_matrix(
                     censored_incomplete_trials["H6-02"] += 1
                 else:
                     res = _verify_away_landing(t_catchup)
-                    h6_02_trials.append(res)
-                    if not res["passed"]:
-                        missed_away_setbacks.append(format_cst(t_catchup))
+                    if res is None:
+                        h6_02_missing_evidence.append(format_cst(t_catchup))
+                    else:
+                        h6_02_trials.append(res)
+                        if not res["passed"]:
+                            missed_away_setbacks.append(format_cst(t_catchup))
         else:
             if edge_ts < h6_eval_start_ts:
                 continue
@@ -1202,9 +1258,12 @@ def _compute_fpt_matrix(
                 censored_incomplete_trials["H6-01"] += 1
             else:
                 res = _verify_away_landing(edge_ts)
-                h6_01_trials.append(res)
-                if not res["passed"]:
-                    missed_away_setbacks.append(format_cst(edge_ts))
+                if res is None:
+                    h6_01_missing_evidence.append(format_cst(edge_ts))
+                else:
+                    h6_01_trials.append(res)
+                    if not res["passed"]:
+                        missed_away_setbacks.append(format_cst(edge_ts))
 
     # H6-03: Apple off->on recovery while zai_jia_mo_shi == off & heating (post-cutover).
     h6_03_trials: list[dict[str, Any]] = []
@@ -1221,7 +1280,7 @@ def _compute_fpt_matrix(
                     prev_ap = st
                     continue
                 t_chk = t + 90.0
-                hm_post = _val_at(ts_home, v_home, t_chk)
+                hm_post = _val_at(ts_home_raw, v_home_raw, t_chk)
                 s_1062 = _val_at(ts_1062, v_1062, t_chk)
                 s_fan = _val_at(ts_fan, v_fan, t_chk)
                 rooms = {z.climate_entity_legacy: _val_at(*climates[z.climate_entity_legacy], t_chk) for z in ZONES}
@@ -1236,25 +1295,39 @@ def _compute_fpt_matrix(
                     )
                     for ev in dataset.events
                 )
-                ok = (
-                    hm_post == "on"
-                    and s_1062 == 36.0
-                    and s_fan == 75.0
-                    and all(rooms[z.climate_entity_legacy] == z.home_target_c for z in ZONES)
-                    and rewrites == 0
-                    and len(warns) == 0
-                    and script_ran
+                readbacks = (
+                    s_1062,
+                    s_fan,
+                    *(rooms[z.climate_entity_legacy] for z in ZONES),
                 )
-                h6_03_trials.append({
-                    "cst": format_cst(t),
-                    "passed": ok,
-                    "script_ran": script_ran,
-                    "rewrites_at_60s": rewrites,
-                    "warnings": len(warns),
-                    "1062": s_1062,
-                    "fan": s_fan,
-                    "rooms": rooms,
-                })
+                independent_fault = (
+                    (not script_ran)
+                    or (rewrites > 0)
+                    or (len(warns) > 0)
+                    or (hm_post is not None and hm_post != "on")
+                )
+                if not independent_fault and not any(v is not None for v in readbacks):
+                    h6_03_missing_evidence.append(format_cst(t))
+                else:
+                    ok = (
+                        hm_post == "on"
+                        and s_1062 == 36.0
+                        and s_fan == 75.0
+                        and all(rooms[z.climate_entity_legacy] == z.home_target_c for z in ZONES)
+                        and rewrites == 0
+                        and len(warns) == 0
+                        and script_ran
+                    )
+                    h6_03_trials.append({
+                        "cst": format_cst(t),
+                        "passed": ok,
+                        "script_ran": script_ran,
+                        "rewrites_at_60s": rewrites,
+                        "warnings": len(warns),
+                        "1062": s_1062,
+                        "fan": s_fan,
+                        "rooms": rooms,
+                    })
         prev_ap = st
 
     # H6-04 & H6-05 lock/single-source protection checks (post-cutover).
@@ -1380,12 +1453,37 @@ def _compute_fpt_matrix(
                         return
                     t_chk = min(t_land + 90.0, dataset.window_end_ts)
                     warn_end = min(t_land + 120.0, dataset.window_end_ts)
-                    hm_post = _val_at(ts_home, v_home, t_chk)
+                    hm_post = _val_at(ts_home_raw, v_home_raw, t_chk)
                     s_1062 = _val_at(ts_1062, v_1062, t_chk)
                     s_fan = _val_at(ts_fan, v_fan, t_chk)
                     rooms = {z.climate_entity_legacy: _val_at(*climates[z.climate_entity_legacy], t_chk) for z in ZONES}
                     warns = _extract_hvac_presence_warnings(dataset.events, s.ts, warn_end)
                     auto_started = bool(owned_autos)
+                    readbacks = (
+                        s_1062,
+                        s_fan,
+                        *(rooms[z.climate_entity_legacy] for z in ZONES),
+                    )
+                    independent_fault = (
+                        false_execution
+                        or premature_execution
+                        or (not auto_started)
+                        or (not heating_executed)
+                        or (len(warns) > 0)
+                        or (hm_post is not None and hm_post != "on")
+                    )
+                    if not independent_fault and not any(v is not None for v in readbacks):
+                        insufficient_evidence_unlocks.append({
+                            "cst": format_cst(s.ts),
+                            "reason": "missing_landing_telemetry",
+                            "qualified_cst": format_cst(qualified_ts) if qualified_ts is not None else None,
+                            "automation_started": auto_started,
+                            "heating_executed": heating_executed,
+                            "home_mode_post": hm_post,
+                            "warnings": len(warns),
+                        })
+                        h6_04_missing_evidence.append(format_cst(s.ts))
+                        return
                     passed = (
                         not false_execution
                         and not premature_execution
@@ -1514,10 +1612,13 @@ def _compute_fpt_matrix(
     max_dp_winter = max(dp_maxes) if dp_maxes else None
     active_dp_med = cycling_kpis["active_dp_bar"].get("median")
     bit0_1143_pct = cycling_kpis.get("bit0_1048_zero_sync_when_1143_eq1_pct")
-    lat_ok_list = [
-        lat is not None and lat <= 900.0
-        for lat in fpt03_latencies
-    ]
+    fpt03_latencies = [lat for lat, _ in fpt03_trials]
+    fpt03_passed = sum(1 for _, ok in fpt03_trials if ok)
+    fpt03_status = (
+        FPTStatus.UNTESTED.value
+        if not fpt03_trials
+        else (FPTStatus.PASS.value if fpt03_passed == len(fpt03_trials) else FPTStatus.FAIL.value)
+    )
 
     return [
         {
@@ -1553,14 +1654,14 @@ def _compute_fpt_matrix(
             "name": "1143 Hydronic Interlock Latency after 1034=1",
             "source_ref": "sensor.lian_dong_hou_xuan_yuan_zi_1143",
             "expected": "1143 transitions 0->1 within 15 min (900s) of home heating activation",
-            "trials": len(fpt03_latencies),
-            "passed": sum(1 for ok in lat_ok_list if ok),
+            "trials": len(fpt03_trials),
+            "passed": fpt03_passed,
             "censored_incomplete_trials": fpt03_censored_count,
             "missing_evidence_count": len(fpt03_missing_evidence),
             "missing_evidence_cst": fpt03_missing_evidence,
             "already_active_count": len(fpt03_already_active),
             "already_active_cst": fpt03_already_active,
-            "status": FPTStatus.UNTESTED.value if not fpt03_latencies else (FPTStatus.PASS.value if all(lat_ok_list) else FPTStatus.FAIL.value),
+            "status": fpt03_status,
             "latencies_sec": fpt03_latencies,
         },
         {
@@ -1610,6 +1711,8 @@ def _compute_fpt_matrix(
             "trials": len(h6_01_trials),
             "passed": sum(1 for x in h6_01_trials if x["passed"]),
             "censored_incomplete_trials": censored_incomplete_trials["H6-01"],
+            "missing_evidence_count": len(h6_01_missing_evidence),
+            "missing_evidence_cst": h6_01_missing_evidence,
             "status": _status_from_trials(h6_01_trials),
             "details": h6_01_trials,
         },
@@ -1622,6 +1725,8 @@ def _compute_fpt_matrix(
             "trials": len(h6_02_trials),
             "passed": sum(1 for x in h6_02_trials if x["passed"]),
             "censored_incomplete_trials": censored_incomplete_trials["H6-02"],
+            "missing_evidence_count": len(h6_02_missing_evidence),
+            "missing_evidence_cst": h6_02_missing_evidence,
             "status": _status_from_trials(h6_02_trials),
             "details": h6_02_trials,
         },
@@ -1634,6 +1739,8 @@ def _compute_fpt_matrix(
             "trials": len(h6_03_trials),
             "passed": sum(1 for x in h6_03_trials if x["passed"]),
             "censored_incomplete_trials": censored_incomplete_trials["H6-03"],
+            "missing_evidence_count": len(h6_03_missing_evidence),
+            "missing_evidence_cst": h6_03_missing_evidence,
             "status": _status_from_trials(h6_03_trials),
             "details": h6_03_trials,
         },
@@ -1646,6 +1753,8 @@ def _compute_fpt_matrix(
             "trials": len(h6_04_trials),
             "passed": sum(1 for x in h6_04_trials if x["passed"]),
             "censored_incomplete_trials": censored_incomplete_trials["H6-04"],
+            "missing_evidence_count": len(h6_04_missing_evidence),
+            "missing_evidence_cst": h6_04_missing_evidence,
             "insufficient_evidence_unlocks": insufficient_evidence_unlocks,
             "status": _status_from_trials(h6_04_trials),
             "details": h6_04_trials,
