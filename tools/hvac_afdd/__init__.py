@@ -7,10 +7,14 @@ from tools.hvac_afdd.acquire import (
     validate_ssh_host,
 )
 from tools.hvac_afdd.domain import (
+    BASELINE_1049_WORDS,
+    BASELINE_1050_WORDS,
     CST,
+    DEFAULT_STUDY_UNDERTEMP_THRESHOLD_C,
     H6_CUTOVER_ISO,
     H6_CUTOVER_TS,
     SCHEMA_VERSION,
+    SUPPLY_SETPOINT_POLICY,
     ZONES,
     ZONES_BY_ADDR,
     ZONES_BY_ID,
@@ -25,6 +29,7 @@ from tools.hvac_afdd.engine import (
     analyze_dataset,
     analyze_from_r2_live,
     analyze_from_sqlite,
+    evaluate_anomalies,
     serialize_report,
 )
 from tools.hvac_afdd.physics import (
@@ -46,7 +51,10 @@ from tools.hvac_afdd.physics import (
 )
 
 __all__ = [
+    "BASELINE_1049_WORDS",
+    "BASELINE_1050_WORDS",
     "CST",
+    "DEFAULT_STUDY_UNDERTEMP_THRESHOLD_C",
     "EngineStateMachine",
     "FPTStatus",
     "H6_CUTOVER_ISO",
@@ -54,6 +62,7 @@ __all__ = [
     "OperatingRegime",
     "PEStatus",
     "SCHEMA_VERSION",
+    "SUPPLY_SETPOINT_POLICY",
     "ZONES",
     "ZONES_BY_ADDR",
     "ZONES_BY_ID",
@@ -67,6 +76,7 @@ __all__ = [
     "ashrae_pws_kpa",
     "benjamini_hochberg_fdr",
     "dew_point_c",
+    "evaluate_anomalies",
     "evaluate_bit12_hysteresis",
     "evaluate_r410a_residuals",
     "fisher_exact_right_tail",

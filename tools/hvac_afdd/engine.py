@@ -6,15 +6,19 @@ import bisect
 import datetime
 import hashlib
 import json
+import math
 import statistics
 from pathlib import Path
 from typing import Any, Sequence
 
 from tools.hvac_afdd.acquire import acquire_from_r2_live, acquire_from_sqlite
 from tools.hvac_afdd.domain import (
+    BASELINE_1049_WORDS,
+    BASELINE_1050_WORDS,
     CHANNEL_WORD_ENTITIES,
     CORE_ENTITIES,
     CST,
+    DEFAULT_STUDY_UNDERTEMP_THRESHOLD_C,
     DISABLED_BY_INTEGRATION_REGISTERS,
     FC03_DRIFT_AUDIT_ADDRESSES,
     H6_AUTOMATION_ENTITIES,
@@ -25,6 +29,7 @@ from tools.hvac_afdd.domain import (
     REGISTER_SCALING,
     REGISTER_TO_RECORDER_ENTITY,
     SCHEMA_VERSION,
+    SUPPLY_SETPOINT_POLICY,
     UNREAD_DYNAMIC_AUDIT_REGISTERS,
     V221_READ_ADDRESSES,
     ZONES,
@@ -1561,6 +1566,28 @@ def _compute_fpt_matrix(
     ]
 
 
+def _parse_word_int(text: str | None) -> int | None:
+    """Parse hex ('0x8104') or decimal ('4104') register word state into an integer."""
+    if text is None:
+        return None
+    cleaned = text.strip()
+    if not cleaned or cleaned in ("unavailable", "unknown"):
+        return None
+    if cleaned.lower().startswith("0x"):
+        try:
+            return int(cleaned, 16)
+        except ValueError:
+            return None
+    try:
+        return int(cleaned, 10)
+    except ValueError:
+        try:
+            val = float(cleaned)
+        except ValueError:
+            return None
+        return int(round(val)) if math.isfinite(val) and abs(val - round(val)) < 1e-6 else None
+
+
 def _compute_pe_coverage(dataset: AcquiredDataset, bit12_samples: Sequence[dict[str, object]]) -> dict[str, Any]:
     """Compute Persistence-of-Excitation coverage across modes, valves, channels, and entities."""
     def _distinct(eid: str) -> list[str]:
@@ -1613,15 +1640,123 @@ def _compute_pe_coverage(dataset: AcquiredDataset, bit12_samples: Sequence[dict[
         if any(len(_distinct(eid)) >= 2 for eid in radiant_eids)
         else PEStatus.PE_UNEXCITED.value
     )
-    humidifier_vals = _distinct(CORE_ENTITIES["humidifier_1168"])
-    humidifier_pe = PEStatus.EXCITED.value if len(humidifier_vals) >= 2 else PEStatus.PE_UNEXCITED.value
-
-    channel_details = {eid: _distinct(eid) for eid in CHANNEL_WORD_ENTITIES}
-    channels_pe = (
+    humidifier_eid = CORE_ENTITIES["humidifier_1168"]
+    humidifier_vals = _distinct(humidifier_eid)
+    hum_active_days = sorted({
+        day_cst(s.ts)
+        for s in dataset.series.get(humidifier_eid, ())
+        if s.ts >= dataset.window_start_ts
+        and s.state_text not in (None, "", "unavailable", "unknown", "off", "0")
+    })
+    humidifier_pe = (
         PEStatus.EXCITED.value
-        if any(len(vals) >= 2 for vals in channel_details.values())
+        if (len(humidifier_vals) >= 2 or hum_active_days)
         else PEStatus.PE_UNEXCITED.value
     )
+
+    mirror_eid = CORE_ENTITIES["setpoint_mirror_1069"]
+    vals_1069 = sorted({
+        round(float(s.numeric), 2)
+        for s in dataset.series.get(mirror_eid, ())
+        if s.ts >= dataset.window_start_ts and s.numeric is not None and math.isfinite(s.numeric)
+    })
+    non_36_days = sorted({
+        day_cst(s.ts)
+        for s in dataset.series.get(mirror_eid, ())
+        if s.ts >= dataset.window_start_ts
+        and s.numeric is not None
+        and math.isfinite(s.numeric)
+        and abs(s.numeric - 36.0) > 1e-6
+    })
+    mirror_1069_pe = PEStatus.EXCITED.value if non_36_days else PEStatus.PE_UNEXCITED.value
+
+    channel_details = {eid: _distinct(eid) for eid in CHANNEL_WORD_ENTITIES}
+    non_one_days_by_entity: dict[str, list[str]] = {}
+    for eid in CHANNEL_WORD_ENTITIES:
+        n1_days = sorted({
+            day_cst(s.ts)
+            for s in dataset.series.get(eid, ())
+            if s.ts >= dataset.window_start_ts
+            and s.state_text not in (None, "", "unavailable", "unknown")
+            and not (s.state_text == "1" or (s.numeric is not None and abs(s.numeric - 1.0) <= 1e-6))
+        })
+        if n1_days:
+            non_one_days_by_entity[eid] = n1_days
+    channels_pe = (
+        PEStatus.EXCITED.value
+        if (any(len(vals) >= 2 for vals in channel_details.values()) or bool(non_one_days_by_entity))
+        else PEStatus.PE_UNEXCITED.value
+    )
+
+    # Register 1049 (fresh_air status word) and 1050 (stage word) non-baseline word tracking.
+    obs_1049_hex: set[str] = set()
+    non_base_1049: dict[tuple[str, str], dict[str, Any]] = {}
+    for s in dataset.series.get(CORE_ENTITIES["stage_word_1049"], ()):
+        if s.ts < dataset.window_start_ts:
+            continue
+        word_val = _parse_word_int(s.state_text)
+        if word_val is None:
+            continue
+        whex = f"0x{word_val:04X}"
+        obs_1049_hex.add(whex)
+        if word_val not in BASELINE_1049_WORDS:
+            d = day_cst(s.ts)
+            rec = non_base_1049.get((whex, d))
+            if rec is None:
+                non_base_1049[(whex, d)] = {
+                    "word_hex": whex,
+                    "word_int": word_val,
+                    "day_cst": d,
+                    "first_ts": s.ts,
+                    "count": 1,
+                }
+            else:
+                rec["first_ts"] = min(float(rec["first_ts"]), s.ts)
+                rec["count"] = int(rec["count"]) + 1
+
+    non_base_1049_list = [
+        {
+            "word_hex": rec["word_hex"],
+            "word_int": rec["word_int"],
+            "day_cst": rec["day_cst"],
+            "first_cst": format_cst(float(rec["first_ts"])),
+            "count": rec["count"],
+        }
+        for _, rec in sorted(non_base_1049.items())
+    ]
+
+    obs_1050: set[int] = set()
+    non_base_1050: dict[tuple[int, str], dict[str, Any]] = {}
+    for s in dataset.series.get(CORE_ENTITIES["stage_word_1050"], ()):
+        if s.ts < dataset.window_start_ts:
+            continue
+        word_val = _parse_word_int(s.state_text)
+        if word_val is None:
+            continue
+        obs_1050.add(word_val)
+        if word_val not in BASELINE_1050_WORDS:
+            d = day_cst(s.ts)
+            rec = non_base_1050.get((word_val, d))
+            if rec is None:
+                non_base_1050[(word_val, d)] = {
+                    "word": word_val,
+                    "day_cst": d,
+                    "first_ts": s.ts,
+                    "count": 1,
+                }
+            else:
+                rec["first_ts"] = min(float(rec["first_ts"]), s.ts)
+                rec["count"] = int(rec["count"]) + 1
+
+    non_base_1050_list = [
+        {
+            "word": rec["word"],
+            "day_cst": rec["day_cst"],
+            "first_cst": format_cst(float(rec["first_ts"])),
+            "count": rec["count"],
+        }
+        for _, rec in sorted(non_base_1050.items())
+    ]
 
     b12_days = {str(r["day"]) for r in bit12_samples if int(r["bit12"]) == 1}  # type: ignore[arg-type]
     if not b12_days:
@@ -1638,8 +1773,24 @@ def _compute_pe_coverage(dataset: AcquiredDataset, bit12_samples: Sequence[dict[
         {"regime": "dehumidification_mode_1041_4", "status": PEStatus.EXCITED.value if ("除湿" in mode_set or "4" in mode_set) else PEStatus.PE_UNEXCITED.value, "observed_values": []},
         {"regime": "away_setback_cycle", "status": away_pe, "transition_days": sorted(home_trans_days)},
         {"regime": "zone_radiant_valves_1093_1103_1114_1116_1133", "status": radiant_pe},
-        {"regime": "humidifier_1168", "status": humidifier_pe, "observed_values": humidifier_vals},
-        {"regime": "channel_words_1134_1140", "status": channels_pe, "distinct_values_by_entity": channel_details},
+        {
+            "regime": "humidifier_1168",
+            "status": humidifier_pe,
+            "observed_values": humidifier_vals,
+            "active_days": hum_active_days,
+        },
+        {
+            "regime": "setpoint_mirror_1069",
+            "status": mirror_1069_pe,
+            "observed_values": vals_1069,
+            "non_36_days": non_36_days,
+        },
+        {
+            "regime": "channel_words_1134_1140",
+            "status": channels_pe,
+            "distinct_values_by_entity": channel_details,
+            "non_one_days_by_entity": non_one_days_by_entity,
+        },
         {"regime": "bit12_high_air_temp_event_1050", "status": b12_pe, "active_days": sorted(b12_days)},
     ]
 
@@ -1654,6 +1805,31 @@ def _compute_pe_coverage(dataset: AcquiredDataset, bit12_samples: Sequence[dict[
         "legacy_unpopulated_count": len(unpopulated_eids),
         "legacy_unpopulated_entities": unpopulated_eids,
         "regime_matrix": regimes,
+        "excitation_watch": {
+            "stage_word_1049": {
+                "baseline_hex": sorted(f"0x{w:04X}" for w in BASELINE_1049_WORDS),
+                "observed_words_hex": sorted(obs_1049_hex),
+                "non_baseline_observations": non_base_1049_list,
+            },
+            "stage_word_1050": {
+                "baseline_words": sorted(BASELINE_1050_WORDS),
+                "observed_words": sorted(obs_1050),
+                "non_baseline_observations": non_base_1050_list,
+            },
+            "humidifier_1168": {
+                "status": humidifier_pe,
+                "active_days": hum_active_days,
+            },
+            "setpoint_mirror_1069": {
+                "status": mirror_1069_pe,
+                "observed_values": vals_1069,
+                "non_36_days": non_36_days,
+            },
+            "channel_words_1134_1140": {
+                "status": channels_pe,
+                "non_one_days_by_entity": non_one_days_by_entity,
+            },
+        },
     }
 
 
@@ -1904,12 +2080,516 @@ def _compute_drop_forensics(
     return forensics, drop_masks
 
 
-def analyze_dataset(dataset: AcquiredDataset) -> dict[str, Any]:
-    """Run all 8 deterministic AFDD domains on an AcquiredDataset."""
+def _weighted_median(weighted_vals: Sequence[tuple[float, float]]) -> float | None:
+    """Compute exact weighted median over (value, weight_sec) step-hold intervals."""
+    valid = sorted((float(v), float(w)) for v, w in weighted_vals if w > 0.0)
+    if not valid:
+        return None
+    half = sum(w for _, w in valid) * 0.5
+    cum = 0.0
+    for idx, (val, w) in enumerate(valid):
+        cum += w
+        if cum > half + 1e-9:
+            return val
+        if abs(cum - half) <= 1e-9 and idx + 1 < len(valid):
+            return 0.5 * (val + valid[idx + 1][0])
+    return valid[-1][0]
+
+
+def _causal_origin_at_window_start(
+    ep_start: float,
+    window_start_ts: float,
+    ts_home_raw: Sequence[float],
+    ts_mode_raw: Sequence[float],
+    ts_1143_raw: Sequence[float],
+) -> float:
+    """Recover true episode origin before window_start_ts when carry-in state started earlier."""
+    if abs(ep_start - window_start_ts) > 1.0:
+        return ep_start
+    candidates: list[float] = []
+    for ts_arr in (ts_home_raw, ts_1143_raw):
+        idx = bisect.bisect_right(ts_arr, ep_start) - 1
+        if idx < 0 or ts_arr[idx] >= window_start_ts:
+            return ep_start
+        candidates.append(float(ts_arr[idx]))
+    idx_mode = bisect.bisect_right(ts_mode_raw, ep_start) - 1
+    if idx_mode >= 0:
+        if ts_mode_raw[idx_mode] >= window_start_ts:
+            return ep_start
+        candidates.append(float(ts_mode_raw[idx_mode]))
+    return max(candidates) if candidates else ep_start
+
+
+def _compute_comfort_alerts(
+    dataset: AcquiredDataset,
+    drop_masks: dict[int, list[tuple[float, float]]],
+    study_threshold_c: float = DEFAULT_STUDY_UNDERTEMP_THRESHOLD_C,
+) -> dict[str, Any]:
+    """Evaluate steady-state home-heating zone temperature deficits after 2h warmup."""
+    home_raw = _raw_state_pts(dataset, CORE_ENTITIES["home_mode_1034"])
+    mode_raw = _raw_state_pts(dataset, CORE_ENTITIES["run_mode_1041"])
+    h143_raw = _num_pts(dataset, CORE_ENTITIES["hydronic_1143"])
+
+    ts_home_raw = [p[0] for p in home_raw]
+    v_home_raw = [p[1] for p in home_raw]
+    ts_mode_raw = [p[0] for p in mode_raw]
+    v_mode_raw = [p[1] for p in mode_raw]
+    ts_1143_raw = [p[0] for p in h143_raw]
+    v_1143_raw = [p[1] for p in h143_raw]
+
+    def _is_active_at(t: float) -> bool:
+        hm = _val_at(ts_home_raw, v_home_raw, t)
+        if hm != "on":
+            return False
+        mode = _val_at(ts_mode_raw, v_mode_raw, t)
+        if mode not in ("制热", "2", None):
+            return False
+        v143 = _val_at(ts_1143_raw, v_1143_raw, t)
+        return v143 is not None and v143 >= 0.5
+
+    # Build continuous steady-state episodes per segment (skipping first 7200s warmup).
+    steady_episodes: list[tuple[float, float, float]] = []
+    for seg in dataset.segments:
+        cuts = sorted(
+            {seg.start_ts, seg.end_ts}
+            | {t for t in ts_home_raw if seg.start_ts < t < seg.end_ts}
+            | {t for t in ts_mode_raw if seg.start_ts < t < seg.end_ts}
+            | {t for t in ts_1143_raw if seg.start_ts < t < seg.end_ts}
+        )
+        raw_active: list[tuple[float, float]] = []
+        for a, b in zip(cuts[:-1], cuts[1:]):
+            if b > a and _is_active_at(a):
+                if raw_active and abs(a - raw_active[-1][1]) <= 1e-6:
+                    raw_active[-1] = (raw_active[-1][0], b)
+                else:
+                    raw_active.append((a, b))
+        for ep_start, ep_end in raw_active:
+            ep_origin = _causal_origin_at_window_start(
+                ep_start,
+                dataset.window_start_ts,
+                ts_home_raw,
+                ts_mode_raw,
+                ts_1143_raw,
+            )
+            ss_start = max(ep_start, ep_origin + 7200.0)
+            if ep_end > ss_start + 1e-6:
+                steady_episodes.append((ep_origin, ss_start, ep_end))
+
+    zones_out: dict[str, Any] = {}
+    for z in ZONES:
+        temp_raw = _num_pts(dataset, z.temp_entity)
+        sp_raw = _num_pts(dataset, z.setpoint_entity)
+        ts_t = [p[0] for p in temp_raw]
+        v_t = [p[1] for p in temp_raw]
+        ts_sp = [p[0] for p in sp_raw]
+        v_sp = [p[1] for p in sp_raw]
+        z_masks = list(drop_masks.get(z.group_base_addr, []))
+
+        clean_spans: list[tuple[float, float, float]] = []
+        for ep_origin, ss_start, ep_end in steady_episodes:
+            span_cuts = sorted(
+                {ss_start, ep_end}
+                | {t for t in ts_t if ss_start < t < ep_end}
+                | {t for t in ts_sp if ss_start < t < ep_end}
+            )
+            invalid_spans: list[tuple[float, float]] = []
+            for a, b in zip(span_cuts[:-1], span_cuts[1:]):
+                if b <= a:
+                    continue
+                if _val_at(ts_t, v_t, a) is None or _val_at(ts_sp, v_sp, a) is None:
+                    invalid_spans.append((a, b))
+            bad_z = union_intervals(z_masks + invalid_spans)
+            for c0, c1 in subtract_intervals([(ss_start, ep_end)], bad_z):
+                if c1 > c0 + 1e-6:
+                    clean_spans.append((ep_origin, c0, c1))
+
+        clean_sec = 0.0
+        weighted_deficits: list[tuple[float, float]] = []
+        max_deficit: float | None = None
+        latest_deficit: float | None = None
+        latest_ts: float | None = None
+        latest_ep_origin: float | None = None
+        cur_streak_sec = 0.0
+        max_streak_sec = 0.0
+        prev_c1: float | None = None
+
+        for ep_origin, c0, c1 in clean_spans:
+            if prev_c1 is not None and c0 > prev_c1 + 1e-6:
+                cur_streak_sec = 0.0
+            piece_cuts = sorted(
+                {c0, c1}
+                | {t for t in ts_t if c0 < t < c1}
+                | {t for t in ts_sp if c0 < t < c1}
+            )
+            for p0, p1 in zip(piece_cuts[:-1], piece_cuts[1:]):
+                dt = p1 - p0
+                if dt <= 0.0:
+                    continue
+                actual = _val_at(ts_t, v_t, p0)
+                target = _val_at(ts_sp, v_sp, p0)
+                if actual is None or target is None:
+                    cur_streak_sec = 0.0
+                    continue
+                deficit = float(target) - float(actual)
+                clean_sec += dt
+                weighted_deficits.append((deficit, dt))
+                max_deficit = deficit if max_deficit is None else max(max_deficit, deficit)
+                latest_deficit = deficit
+                latest_ts = p1
+                latest_ep_origin = ep_origin
+                if deficit >= float(study_threshold_c) - 1e-9:
+                    cur_streak_sec += dt
+                    max_streak_sec = max(max_streak_sec, cur_streak_sec)
+                else:
+                    cur_streak_sec = 0.0
+            prev_c1 = c1
+
+        ref_temp_c: float | None = None
+        if z.group_base_addr == 1105 and z.ref_temp_entities:
+            ref_pts = _valid_num_pts(dataset, z.ref_temp_entities[0])
+            if ref_pts:
+                ref_ts = [p[0] for p in ref_pts]
+                ref_vals = [p[1] for p in ref_pts]
+                ref_lookup_t = latest_ts if latest_ts is not None else dataset.window_end_ts
+                rv = _val_at(ref_ts, ref_vals, ref_lookup_t)
+                if rv is not None:
+                    ref_temp_c = round(float(rv), 2)
+
+        ep_cst = (
+            format_cst(latest_ep_origin)
+            if latest_ep_origin is not None
+            else (format_cst(steady_episodes[-1][0]) if steady_episodes else None)
+        )
+        steady_min = round(clean_sec / 60.0, 2)
+        if clean_sec < 1800.0 - 1e-6 or latest_deficit is None or latest_ep_origin is None:
+            entry: dict[str, Any] = {
+                "zone_id": z.zone_id.value,
+                "physical_room_cn": z.physical_room_cn,
+                "group_base_addr": z.group_base_addr,
+                "status": PEStatus.PE_UNEXCITED.value,
+                "alert": False,
+                "episode_start_cst": ep_cst,
+                "steady_duration_min": steady_min,
+                "median_deficit_C": None,
+                "max_deficit_C": None,
+                "latest_deficit_C": None,
+                "sustained_ge_threshold_min": 0.0,
+                "max_sustained_ge_threshold_min": 0.0,
+            }
+        else:
+            med_def = _weighted_median(weighted_deficits)
+            is_study = z.group_base_addr == 1105
+            is_alert = bool(
+                is_study
+                and cur_streak_sec >= 1800.0 - 1e-6
+                and latest_deficit >= float(study_threshold_c) - 1e-9
+            )
+            entry = {
+                "zone_id": z.zone_id.value,
+                "physical_room_cn": z.physical_room_cn,
+                "group_base_addr": z.group_base_addr,
+                "status": "ALERT" if is_alert else "OK",
+                "alert": is_alert,
+                "episode_start_cst": ep_cst,
+                "steady_duration_min": steady_min,
+                "median_deficit_C": round(float(med_def), 2) if med_def is not None else None,
+                "max_deficit_C": round(float(max_deficit), 2) if max_deficit is not None else None,
+                "latest_deficit_C": round(float(latest_deficit), 2),
+                "sustained_ge_threshold_min": round(cur_streak_sec / 60.0, 2),
+                "max_sustained_ge_threshold_min": round(max_streak_sec / 60.0, 2),
+            }
+        if z.group_base_addr == 1105 and z.ref_temp_entities:
+            entry["independent_ref_entity"] = z.ref_temp_entities[0]
+            entry["independent_ref_temp_C"] = ref_temp_c
+        zones_out[z.zone_id.value] = entry
+
+    return {
+        "policy": {
+            "study_undertemp_threshold_C": round(float(study_threshold_c), 3),
+            "supply_setpoint_policy": SUPPLY_SETPOINT_POLICY,
+        },
+        "study_1105": dict(zones_out[ZONES_BY_ADDR[1105].zone_id.value]),
+        "zones": zones_out,
+    }
+
+
+def _fpt_fail_discriminator(item: dict[str, Any]) -> str:
+    """Derive deterministic timestamp or count suffix for a FAIL item in fpt_matrix."""
+    details = item.get("details")
+    if isinstance(details, list) and details:
+        failing = [d for d in details if isinstance(d, dict) and not d.get("passed", True)]
+        csts = sorted(str(d["cst"]) for d in failing if d.get("cst"))
+        if csts:
+            return csts[-1]
+        return f"failed_{len(failing)}"
+    ts_candidates: list[str] = []
+    for key in ("missed_away_setbacks", "already_away_duplicate_setbacks"):
+        vals = item.get(key)
+        if isinstance(vals, list):
+            ts_candidates.extend(str(v) for v in vals if v)
+    warns = item.get("presence_automation_warnings")
+    if isinstance(warns, list):
+        for w in warns:
+            if isinstance(w, dict) and w.get("cst"):
+                ts_candidates.append(str(w["cst"]))
+    if ts_candidates:
+        return sorted(ts_candidates)[-1]
+    if str(item.get("test_id")) == "H6-05":
+        return (
+            f"false_{int(item.get('apple_single_drop_false_setbacks') or 0)}"
+            f"_{int(item.get('indoor_unlock_false_triggers') or 0)}"
+            f"_{int(item.get('home_state_unlock_false_triggers') or 0)}"
+        )
+    if "trials" in item and "passed" in item:
+        trials = int(item.get("trials") or 0)
+        passed = int(item.get("passed") or 0)
+        return f"failed_{max(trials - passed, 0)}/{trials}"
+    if item.get("active_dp_median_bar") is not None:
+        return f"dp_{item['active_dp_median_bar']}"
+    if item.get("max_observed_dp_C") is not None:
+        return f"dp_{item['max_observed_dp_C']}"
+    return "fail"
+
+
+def evaluate_anomalies(report: dict[str, Any]) -> list[dict[str, Any]]:
+    """Evaluate a finished AFDD report deterministically into sorted anomaly records."""
+    found: dict[str, dict[str, Any]] = {}
+
+    def _add(kind: str, fingerprint: str, severity: str, summary: str, details: dict[str, Any]) -> None:
+        if fingerprint not in found:
+            found[fingerprint] = {
+                "kind": kind,
+                "fingerprint": fingerprint,
+                "severity": severity,
+                "summary": summary,
+                "details": details,
+            }
+
+    # 1. Study steady-state under-temperature comfort alert.
+    comfort = report.get("comfort_alerts") or {}
+    study = comfort.get("study_1105") or (comfort.get("zones") or {}).get("1105_shufang") or {}
+    if study.get("alert") is True:
+        ep_cst = str(study.get("episode_start_cst") or "unknown")
+        policy = comfort.get("policy") or {}
+        _add(
+            "study_undertemp_3c",
+            f"study_undertemp_3c:{ep_cst}",
+            "warning",
+            f"Study (1105) steady-state under-temp alert (episode {ep_cst}, latest deficit {study.get('latest_deficit_C')}C).",
+            {
+                "zone_id": study.get("zone_id", "1105_shufang"),
+                "episode_start_cst": ep_cst,
+                "latest_deficit_C": study.get("latest_deficit_C"),
+                "sustained_ge_threshold_min": study.get("sustained_ge_threshold_min"),
+                "independent_ref_temp_C": study.get("independent_ref_temp_C"),
+                "supply_setpoint_policy": policy.get("supply_setpoint_policy", SUPPLY_SETPOINT_POLICY),
+            },
+        )
+
+    # 2. Functional Performance Test failures.
+    for item in report.get("fpt_matrix") or []:
+        if not isinstance(item, dict) or item.get("status") != FPTStatus.FAIL.value:
+            continue
+        test_id = str(item.get("test_id") or "unknown")
+        suffix = _fpt_fail_discriminator(item)
+        _add(
+            "fpt_fail",
+            f"fpt_fail:{test_id}:{suffix}",
+            "error",
+            f"{test_id} failed ({item.get('name', test_id)}).",
+            {
+                "test_id": test_id,
+                "name": item.get("name"),
+                "suffix": suffix,
+            },
+        )
+
+    # 3. Physical residual and anti-condensation failures.
+    res = report.get("residuals") or {}
+    for key, side in (
+        ("r410a_low_active_1162_1163", "low_active"),
+        ("r410a_high_active_1164_1165", "high_active"),
+        ("r410a_low_idle_1162_1163", "low_idle"),
+        ("r410a_high_idle_1164_1165", "high_idle"),
+    ):
+        entry = res.get(key)
+        if isinstance(entry, dict) and entry.get("status") == FPTStatus.FAIL.value:
+            _add(
+                "residual_fail",
+                f"residual:r410a_{side}",
+                "error",
+                f"R410A saturation residual FAIL on {key} (P95={entry.get('abs_p95_bar')} bar).",
+                {"key": key, "abs_p95_bar": entry.get("abs_p95_bar")},
+            )
+    for key, side in (
+        ("humidity_ratio_1045_std_patm", "humidity_ratio_1045"),
+        ("humidity_ratio_1046_std_patm", "humidity_ratio_1046"),
+    ):
+        entry = res.get(key)
+        if isinstance(entry, dict) and entry.get("status") == FPTStatus.FAIL.value:
+            _add(
+                "residual_fail",
+                f"residual:psychrometric_{side}",
+                "error",
+                f"Psychrometric residual FAIL on {key} (MAE={entry.get('abs_mae')} g/kg).",
+                {"key": key, "abs_mae": entry.get("abs_mae")},
+            )
+    dp_res = res.get("dew_point_residuals_C") or {}
+    if isinstance(dp_res, dict):
+        for zk, entry in sorted(dp_res.items()):
+            if isinstance(entry, dict) and entry.get("status") == FPTStatus.FAIL.value:
+                _add(
+                    "residual_fail",
+                    f"residual:psychrometric_dew_point_{zk}",
+                    "error",
+                    f"Zone {zk} dew-point residual FAIL (MAE={entry.get('abs_mae')}C).",
+                    {"zone_id": zk, "abs_mae": entry.get("abs_mae")},
+                )
+    winter_margins = ((res.get("anti_condensation_margins") or {}).get("winter_observed_and_vs_15C")) or {}
+    if isinstance(winter_margins, dict):
+        for zk, entry in sorted(winter_margins.items()):
+            if isinstance(entry, dict) and (
+                entry.get("summer_15C_status") == "CONDENSATION_RISK"
+                or entry.get("status") == "CONDENSATION_RISK"
+            ):
+                _add(
+                    "residual_fail",
+                    f"residual:anti_condensation:{zk}",
+                    "error",
+                    f"Zone {zk} anti-condensation margin CONDENSATION_RISK.",
+                    {
+                        "zone_id": zk,
+                        "dew_point_max_C": entry.get("dew_point_max_C"),
+                        "margin_vs_summer_15C_at_winter_max_dp_C": entry.get("margin_vs_summer_15C_at_winter_max_dp_C"),
+                    },
+                )
+
+    # 4. Whole-home external co-occurrence trigger detection.
+    wh_verdict = ((report.get("drop_forensics") or {}).get("whole_home_cooccurrence_verdict")) or {}
+    if wh_verdict.get("verdict") == "COOCCURRENCE_DETECTED":
+        _add(
+            "cooccurrence_detected",
+            "cooccurrence_detected",
+            "warning",
+            "Whole-home Fisher+BH FDR scan detected non-HVAC co-occurrence triggers.",
+            {
+                "total_events_scanned": wh_verdict.get("total_events_scanned"),
+                "total_sig_non_hvac_fdr_count": wh_verdict.get("total_sig_non_hvac_fdr_count"),
+            },
+        )
+
+    # 5. New Persistence-of-Excitation detections.
+    pe = report.get("pe_coverage") or {}
+    watch = pe.get("excitation_watch") or {}
+    regimes_by_name = {
+        r.get("regime"): r
+        for r in (pe.get("regime_matrix") or [])
+        if isinstance(r, dict) and r.get("regime")
+    }
+    fallback_day = str(report.get("as_of_cst") or "")[:10] or "unknown"
+
+    for obs in (watch.get("stage_word_1049") or {}).get("non_baseline_observations") or []:
+        if not isinstance(obs, dict):
+            continue
+        whex = str(obs.get("word_hex") or "")
+        dcst = str(obs.get("day_cst") or fallback_day)
+        _add(
+            "new_excitation",
+            f"new_excitation:1049:{whex}:{dcst}",
+            "info",
+            f"Register 1049 observed non-baseline word {whex} on {dcst}.",
+            obs,
+        )
+
+    for obs in (watch.get("stage_word_1050") or {}).get("non_baseline_observations") or []:
+        if not isinstance(obs, dict):
+            continue
+        word = obs.get("word")
+        dcst = str(obs.get("day_cst") or fallback_day)
+        _add(
+            "new_excitation",
+            f"new_excitation:1050:{word}:{dcst}",
+            "info",
+            f"Register 1050 observed non-baseline word {word} on {dcst}.",
+            obs,
+        )
+
+    hum = watch.get("humidifier_1168") or regimes_by_name.get("humidifier_1168") or {}
+    if hum.get("status") in (PEStatus.EXCITED.value, PEStatus.PARTIAL_EXCITED.value):
+        for dcst in (hum.get("active_days") or [fallback_day]):
+            _add(
+                "new_excitation",
+                f"new_excitation:humidifier_1168:{dcst}",
+                "info",
+                f"Humidifier 1168 showed active excitation on {dcst}.",
+                {"regime": "humidifier_1168", "day_cst": str(dcst), "status": hum.get("status")},
+            )
+
+    m1069 = watch.get("setpoint_mirror_1069") or regimes_by_name.get("setpoint_mirror_1069") or {}
+    if m1069.get("status") in (PEStatus.EXCITED.value, PEStatus.PARTIAL_EXCITED.value):
+        for dcst in (m1069.get("non_36_days") or [fallback_day]):
+            _add(
+                "new_excitation",
+                f"new_excitation:setpoint_mirror_1069:{dcst}",
+                "info",
+                f"Register 1069 departed 36.0C baseline on {dcst}.",
+                {
+                    "regime": "setpoint_mirror_1069",
+                    "day_cst": str(dcst),
+                    "observed_values": m1069.get("observed_values"),
+                },
+            )
+
+    ch = watch.get("channel_words_1134_1140") or regimes_by_name.get("channel_words_1134_1140") or {}
+    if ch.get("status") in (PEStatus.EXCITED.value, PEStatus.PARTIAL_EXCITED.value):
+        n1_by_entity = ch.get("non_one_days_by_entity") or {}
+        if isinstance(n1_by_entity, dict) and n1_by_entity:
+            for eid, days in sorted(n1_by_entity.items()):
+                for dcst in (days or [fallback_day]):
+                    _add(
+                        "new_excitation",
+                        f"new_excitation:{eid}:{dcst}",
+                        "info",
+                        f"Channel word {eid} left baseline value 1 on {dcst}.",
+                        {"entity_id": eid, "day_cst": str(dcst)},
+                    )
+        else:
+            distinct_by_e = (regimes_by_name.get("channel_words_1134_1140") or {}).get("distinct_values_by_entity") or {}
+            emitted_ch = False
+            if isinstance(distinct_by_e, dict):
+                for eid, vals in sorted(distinct_by_e.items()):
+                    if isinstance(vals, list) and any(str(v) != "1" for v in vals):
+                        emitted_ch = True
+                        _add(
+                            "new_excitation",
+                            f"new_excitation:{eid}:{fallback_day}",
+                            "info",
+                            f"Channel word {eid} excited ({vals}).",
+                            {"entity_id": eid, "day_cst": fallback_day, "values": vals},
+                        )
+            if not emitted_ch:
+                _add(
+                    "new_excitation",
+                    f"new_excitation:channel_words_1134_1140:{fallback_day}",
+                    "info",
+                    "Channel words 1134-1140 showed excitation.",
+                    {"regime": "channel_words_1134_1140", "day_cst": fallback_day},
+                )
+
+    return sorted(found.values(), key=lambda x: (str(x["kind"]), str(x["fingerprint"])))
+
+
+def analyze_dataset(
+    dataset: AcquiredDataset,
+    *,
+    study_threshold_c: float = DEFAULT_STUDY_UNDERTEMP_THRESHOLD_C,
+) -> dict[str, Any]:
+    """Run all deterministic AFDD domains on an AcquiredDataset."""
     residuals, cycling_kpis, _, bit12_samples = _compute_cycling_and_residuals(dataset)
     lags = _compute_lags(dataset)
     drop_forensics, drop_masks = _compute_drop_forensics(dataset, bit12_samples)
     zone_gain = _compute_zone_gain(dataset, drop_masks)
+    comfort_alerts = _compute_comfort_alerts(dataset, drop_masks, study_threshold_c=study_threshold_c)
     fpt_matrix = _compute_fpt_matrix(dataset, residuals, cycling_kpis)
     pe_coverage = _compute_pe_coverage(dataset, bit12_samples)
     fc03_diff = _compute_fc03_diff(dataset)
@@ -1942,6 +2622,7 @@ def analyze_dataset(dataset: AcquiredDataset) -> dict[str, Any]:
         "residuals": residuals,
         "lags": lags,
         "zone_gain": zone_gain,
+        "comfort_alerts": comfort_alerts,
         "cycling_kpis": cycling_kpis,
         "fpt_matrix": fpt_matrix,
         "pe_coverage": pe_coverage,
@@ -1959,15 +2640,16 @@ def analyze_from_sqlite(
     whole_home_db_path: Path | str | None = None,
     fc03_path: Path | str | None = None,
     hours: float | None = None,
+    study_threshold_c: float = DEFAULT_STUDY_UNDERTEMP_THRESHOLD_C,
 ) -> dict[str, Any]:
-    """Read local SQLite database read-only and return deterministic 8-domain AFDD report."""
+    """Read local SQLite database read-only and return deterministic AFDD report."""
     dataset = acquire_from_sqlite(
         db_path,
         whole_home_db_path=whole_home_db_path,
         fc03_path=fc03_path,
         hours=hours,
     )
-    return analyze_dataset(dataset)
+    return analyze_dataset(dataset, study_threshold_c=study_threshold_c)
 
 
 def analyze_from_r2_live(
@@ -1975,10 +2657,11 @@ def analyze_from_r2_live(
     hours: float = 48.0,
     fc03_path: Path | str | None = None,
     ssh_host: str = "r2",
+    study_threshold_c: float = DEFAULT_STUDY_UNDERTEMP_THRESHOLD_C,
 ) -> dict[str, Any]:
-    """Stream read-only WAL data via `ssh r2` and return deterministic 8-domain AFDD report."""
+    """Stream read-only WAL data via `ssh r2` and return deterministic AFDD report."""
     dataset = acquire_from_r2_live(hours=hours, fc03_path=fc03_path, ssh_host=ssh_host)
-    return analyze_dataset(dataset)
+    return analyze_dataset(dataset, study_threshold_c=study_threshold_c)
 
 
 def serialize_report(report: dict[str, Any], *, compact: bool = False) -> str:

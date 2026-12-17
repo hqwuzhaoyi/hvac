@@ -10,6 +10,11 @@ from typing import Any
 SCHEMA_VERSION = "1.0.0"
 CST = datetime.timezone(datetime.timedelta(hours=8))
 
+DEFAULT_STUDY_UNDERTEMP_THRESHOLD_C: float = 3.0
+SUPPLY_SETPOINT_POLICY: str = "hold_1062_pending_hydraulic_balance"
+BASELINE_1049_WORDS: frozenset[int] = frozenset({0x8104, 0x8504, 0xA104, 0xA504})
+BASELINE_1050_WORDS: frozenset[int] = frozenset({0, 1, 4, 5, 8, 9, 12, 13, 4100, 4101, 4104, 4105, 4108, 4109})
+
 # Cutover timestamp when the redesigned H6 presence/setback/recovery/lock-fallback logic went live.
 H6_CUTOVER_ISO = "2026-12-15T13:24:42+08:00"
 H6_CUTOVER_TS = datetime.datetime(2026, 12, 15, 13, 24, 42, tzinfo=CST).timestamp()
