@@ -2955,6 +2955,183 @@ class FPTLandingInvalidationAndInterlockTest(unittest.TestCase):
                 self.assertEqual((fpt_lb["H6-04"]["status"], rc_lb), ("FAIL", 0), msg=bad_name)
                 self.assertTrue(any(a["fingerprint"].startswith("fpt_fail:H6-04:") for a in out_lb["new_anomalies"]), msg=bad_name)
 
+    def test_fpt03_early_cycle_termination_and_off_boundaries(self) -> None:
+        t0 = datetime.datetime(2026, 12, 16, 12, 0, 0, tzinfo=CST).timestamp()
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            cases: list[tuple[str, list[tuple[float, str]], list[tuple[float, str]], str, int, int, int, list[float | None], int, str | None]] = [
+                (
+                    "early_off",
+                    [(0, "off"), (100, "on"), (300, "off"), (500, "on")],
+                    [(0, "0"), (510, "1")],
+                    FPTStatus.PASS.value,
+                    1,
+                    1,
+                    1,
+                    [10.0],
+                    2,
+                    None,
+                ),
+                (
+                    "rise_away",
+                    [(0, "off"), (100, "on"), (300, "off")],
+                    [(0, "0"), (510, "1")],
+                    FPTStatus.UNTESTED.value,
+                    0,
+                    0,
+                    1,
+                    [],
+                    2,
+                    None,
+                ),
+                (
+                    "off_deadline",
+                    [(0, "off"), (100, "on"), (300, "off")],
+                    [(0, "0")],
+                    FPTStatus.UNTESTED.value,
+                    0,
+                    0,
+                    1,
+                    [],
+                    2,
+                    None,
+                ),
+                (
+                    "before_off",
+                    [(0, "off"), (100, "on"), (300, "off")],
+                    [(0, "0"), (299, "1")],
+                    FPTStatus.PASS.value,
+                    1,
+                    1,
+                    0,
+                    [199.0],
+                    2,
+                    None,
+                ),
+                (
+                    "at_exact_off",
+                    [(0, "off"), (100, "on"), (300, "off")],
+                    [(0, "0"), (300, "1")],
+                    FPTStatus.UNTESTED.value,
+                    0,
+                    0,
+                    1,
+                    [],
+                    2,
+                    None,
+                ),
+                (
+                    "proven",
+                    [(0, "off"), (100, "on"), (1200, "off"), (1300, "on")],
+                    [(0, "0"), (1310, "1")],
+                    FPTStatus.FAIL.value,
+                    2,
+                    1,
+                    0,
+                    [None, 10.0],
+                    0,
+                    "fpt_fail:FPT-03:failed_1/2",
+                ),
+            ]
+            for name, trans, hyd, st, tr, pas, cen, lats, exp_rc, exp_fp in cases:
+                p = d / f"{name}.sqlite"
+                _create_mini_recorder_db(
+                    p,
+                    self._build_fpt_fixture(t0, total_sec=2400, transitions=trans, readbacks=[], hydronic=hyd),
+                )
+                rep = analyze_from_sqlite(p)
+                fpt3 = {x["test_id"]: x for x in rep["fpt_matrix"]}["FPT-03"]
+                self.assertEqual(
+                    (
+                        fpt3["status"],
+                        fpt3["trials"],
+                        fpt3["passed"],
+                        fpt3["censored_incomplete_trials"],
+                        fpt3["latencies_sec"],
+                    ),
+                    (st, tr, pas, cen, lats),
+                    msg=name,
+                )
+                rc, out = self._cli_precheck(p)
+                self.assertEqual(rc, exp_rc, msg=name)
+                if exp_fp is not None:
+                    self.assertEqual([a["fingerprint"] for a in out["new_anomalies"]], [exp_fp], msg=name)
+                else:
+                    self.assertFalse(out["trigger"], msg=name)
+
+    def test_h6_03_automation_triggered_only_fails_and_script_controls_pass(self) -> None:
+        t0 = H6_CUTOVER_TS + 3600.0
+        landing_eids = (
+            "number.zhi_re_gong_shui_she_ding_dian",
+            "number.xin_feng_feng_su",
+            "climate.ke_ting_heng_wen_qi",
+            "climate.zhu_wo_heng_wen_qi",
+            "climate.ci_wo_heng_wen_qi",
+            "climate.shu_fang_heng_wen_qi",
+        )
+        home_vals = (36.0, 75, 24.0, 25.0, 26.0, 25.0)
+        valid_rb: list[tuple[str, float, str, dict[str, object] | None]] = [
+            (eid, 110.0, str(int(val)) if idx < 2 else "heat", None if idx < 2 else {"temperature": val})
+            for idx, (eid, val) in enumerate(zip(landing_eids, home_vals))
+        ]
+        inval_rb: list[tuple[str, float, str, dict[str, object] | None]] = valid_rb + [
+            (eid, 120.0, "unavailable", None) for eid in landing_eids
+        ]
+        auto_ev = ("automation_triggered", t0 + 101.0, {"entity_id": "automation.quan_wu_dao_jia_kong_diao_hui_fu"})
+        script_ev = ("script_started", t0 + 101.0, {"entity_id": "script.hvac_apply_home_heating"})
+        call_ev = ("call_service", t0 + 101.5, {"domain": "script", "service": "hvac_apply_home_heating"})
+
+        cases = [
+            ("triggeronly", inval_rb, [auto_ev], FPTStatus.FAIL.value, 1, 0, 0, True, False, 0),
+            ("triggeronly_valid", valid_rb, [auto_ev], FPTStatus.FAIL.value, 1, 0, 0, True, False, 0),
+            ("noscript", inval_rb, [], FPTStatus.FAIL.value, 1, 0, 0, False, False, 0),
+            ("script_started_valid", valid_rb, [script_ev], FPTStatus.PASS.value, 1, 1, 0, False, True, 2),
+            ("call_service_with_trigger_valid", valid_rb, [auto_ev, call_ev], FPTStatus.PASS.value, 1, 1, 0, True, True, 2),
+            ("script_started_inval", inval_rb, [script_ev], FPTStatus.UNTESTED.value, 0, 0, 1, None, None, 2),
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            for name, rb, evs, exp_status, exp_trials, exp_passed, exp_missing, exp_auto, exp_script, exp_rc in cases:
+                p = d / f"h6_03_{name}.sqlite"
+                extra: list[tuple[str, float, str, dict[str, object] | None]] = [
+                    ("select.yun_xing_mo_shi", 0, "制热", None),
+                    ("input_boolean.applejia_ting_you_ren", 0, "off", None),
+                    ("input_boolean.applejia_ting_you_ren", 100, "on", None),
+                    *rb,
+                ]
+                _create_mini_recorder_db(
+                    p,
+                    self._build_fpt_fixture(
+                        t0,
+                        total_sec=2100,
+                        transitions=[(0, "off"), (102, "on")],
+                        readbacks=[],
+                        hydronic=[(0, "0"), (110, "1")],
+                        extra_rows=extra,
+                    ),
+                    evs,
+                )
+                rep = analyze_from_sqlite(p)
+                h6_03 = {x["test_id"]: x for x in rep["fpt_matrix"]}["H6-03"]
+                self.assertEqual(
+                    (h6_03["status"], h6_03["trials"], h6_03["passed"], h6_03["missing_evidence_count"]),
+                    (exp_status, exp_trials, exp_passed, exp_missing),
+                    msg=name,
+                )
+                if exp_auto is not None:
+                    self.assertEqual(h6_03["details"][0]["automation_started"], exp_auto, msg=name)
+                    self.assertEqual(h6_03["details"][0]["script_ran"], exp_script, msg=name)
+                rc, out = self._cli_precheck(p)
+                self.assertEqual(rc, exp_rc, msg=name)
+                if exp_rc == 0:
+                    self.assertTrue(
+                        any(a["fingerprint"].startswith("fpt_fail:H6-03:") for a in out["new_anomalies"]),
+                        msg=name,
+                    )
+                else:
+                    self.assertFalse(out["trigger"], msg=name)
+
 
 if __name__ == "__main__":
     unittest.main()

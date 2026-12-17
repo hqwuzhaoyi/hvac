@@ -911,14 +911,24 @@ def _compute_fpt_matrix(
                             "rooms": room_tgts,
                         })
             elif st == "on":
+                next_off_ts: float | None = None
+                for j_home in range(i_home + 1, len(ts_home)):
+                    if v_home[j_home] == "off":
+                        next_off_ts = ts_home[j_home]
+                        break
                 t_deadline = t + 900.0
+                early_off = next_off_ts is not None and next_off_ts <= t_deadline
                 idx_143 = bisect.bisect_left(ts_1143, t)
-                k_after = bisect.bisect_right(ts_1143, t_deadline)
+                k_end = (
+                    bisect.bisect_left(ts_1143, next_off_ts)
+                    if early_off and next_off_ts is not None
+                    else bisect.bisect_right(ts_1143, t_deadline)
+                )
                 pre_val: float | None = v_1143[idx_143 - 1] if idx_143 > 0 else None
                 prev_val = pre_val
                 seen_low_in_window = pre_val is not None and pre_val < 0.5
                 raw_lat_in_window: float | None = None
-                for k in range(idx_143, k_after):
+                for k in range(idx_143, k_end):
                     ts_k, val_k = ts_1143[k], v_1143[k]
                     if val_k is not None and val_k >= 0.5 and prev_val is not None and prev_val < 0.5:
                         raw_lat_in_window = ts_k - t
@@ -937,20 +947,15 @@ def _compute_fpt_matrix(
                     else:
                         fpt03_missing_evidence.append(format_cst(t))
                 else:
-                    if t_deadline > dataset.window_end_ts:
+                    if early_off or t_deadline > dataset.window_end_ts:
                         fpt03_censored_count += 1
                     else:
                         end_val = _val_at(ts_1143, v_1143, t_deadline)
                         if end_val is None or end_val >= 0.5:
                             fpt03_missing_evidence.append(format_cst(t))
                         else:
-                            next_off_ts: float | None = None
-                            for j_home in range(i_home + 1, len(ts_home)):
-                                if v_home[j_home] == "off":
-                                    next_off_ts = ts_home[j_home]
-                                    break
                             prev_late: float | None = end_val
-                            for k in range(k_after, len(ts_1143)):
+                            for k in range(k_end, len(ts_1143)):
                                 ts_k, val_k = ts_1143[k], v_1143[k]
                                 if next_off_ts is not None and ts_k >= next_off_ts:
                                     break
@@ -1286,11 +1291,16 @@ def _compute_fpt_matrix(
                 rooms = {z.climate_entity_legacy: _val_at(*climates[z.climate_entity_legacy], t_chk) for z in ZONES}
                 rewrites = _count_hvac_rewrite_calls(dataset.events, t + 45.0, t + 85.0)
                 warns = _extract_hvac_presence_warnings(dataset.events, t, t + 120.0)
+                automation_started = any(
+                    (t - 2.0) <= ev.ts <= (t + 10.0)
+                    and ev.event_type == "automation_triggered"
+                    and ev.data.get("entity_id") == H6_AUTOMATION_ENTITIES["home_recovery"]
+                    for ev in dataset.events
+                )
                 script_ran = any(
                     (t - 2.0) <= ev.ts <= (t + 10.0)
                     and (
                         (ev.event_type == "script_started" and ev.data.get("entity_id") == H6_SCRIPT_ENTITIES["home_heating"])
-                        or (ev.event_type == "automation_triggered" and ev.data.get("entity_id") == H6_AUTOMATION_ENTITIES["home_recovery"])
                         or (ev.event_type == "call_service" and ev.data.get("domain") == "script" and ev.data.get("service") == "hvac_apply_home_heating")
                     )
                     for ev in dataset.events
@@ -1321,6 +1331,7 @@ def _compute_fpt_matrix(
                     h6_03_trials.append({
                         "cst": format_cst(t),
                         "passed": ok,
+                        "automation_started": automation_started,
                         "script_ran": script_ran,
                         "rewrites_at_60s": rewrites,
                         "warnings": len(warns),
