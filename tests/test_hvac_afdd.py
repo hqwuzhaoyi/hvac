@@ -1662,7 +1662,7 @@ class ComfortAlertsTest(unittest.TestCase):
             )
             anoms = [a for a in evaluate_anomalies(rep_alert) if a["kind"] == "study_undertemp_3c"]
             self.assertEqual(len(anoms), 1)
-            self.assertEqual(anoms[0]["fingerprint"], f"study_undertemp_3c:{st_alert['episode_start_cst']}")
+            self.assertEqual(anoms[0]["fingerprint"], "study_undertemp_3c:2026-12-16T18:00:00+08:00")
 
     def test_unavailable_gap_and_below_threshold_dip_reset_continuous_streak(self) -> None:
         t0 = datetime.datetime(2026, 12, 16, 18, 0, 0, tzinfo=CST).timestamp()
@@ -1706,34 +1706,210 @@ class ComfortAlertsTest(unittest.TestCase):
             self.assertEqual(st_dip["sustained_ge_threshold_min"], 20.0)
             self.assertEqual(st_dip["max_sustained_ge_threshold_min"], 35.0)
 
+    def test_ended_conditions_missing_mode_raw_carry_and_sliding_origin_stability(self) -> None:
+        t0 = datetime.datetime(2026, 12, 16, 12, 0, 0, tzinfo=CST).timestamp()
+
+        def _row(eid: str, mins: float, val: str) -> tuple[str, float, str, None]:
+            return (eid, t0 + 60.0 * mins, val, None)
+
+        def _comfort_base(total_min: int, extra: Iterable[tuple[str, float, str, None]], *, include_mode: bool = True) -> list[tuple[str, float, str, None]]:
+            # Include clean baseline thermals across 4 zones + 1048 samples every 10s so segment reaches t_end.
+            rows = _clean_watchdog_rows(t0, duration_min=total_min, home_mode="on", hydronic="1")
+            rows = [
+                r for r in rows
+                if r[0] not in ("sensor.ci_wo_wen_du", "sensor.ci_wo_lu_dian", "sensor.1105_zu_mu_biao_wen_du_1113")
+                and (include_mode or r[0] != "select.yun_xing_mo_shi")
+            ]
+            dp_23 = f"{_indep_magnus_dp_c(23.0, 45.0):.1f}"
+            rows.extend([
+                _row("sensor.ci_wo_wen_du", 0.0, "23.0"),
+                _row("sensor.ci_wo_lu_dian", 0.0, dp_23),
+                _row("sensor.1105_zu_mu_biao_wen_du_1113", 0.0, "26.0"),
+                _row("sensor.1105_zu_mu_biao_wen_du_1113", float(total_min), "26.0"),
+                *extra,
+            ])
+            return rows
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            # 1) Away at min 160 -> trailing 0.0, historical max 40.0, latest 3.0, OK
+            db_away = d / "away.sqlite"
+            _create_mini_recorder_db(db_away, _comfort_base(180, [_row("switch.zai_jia_mo_shi", 160.0, "off")]))
+            st_away = analyze_from_sqlite(db_away)["comfort_alerts"]["study_1105"]
+            self.assertEqual((st_away["status"], st_away["alert"], st_away["sustained_ge_threshold_min"], st_away["max_sustained_ge_threshold_min"], st_away["latest_deficit_C"]), ("OK", False, 0.0, 40.0, 3.0))
+
+            # 2) Cooling at min 160 -> OK, precheck exit 2
+            db_cool = d / "cool.sqlite"
+            _create_mini_recorder_db(db_cool, _comfort_base(180, [_row("select.yun_xing_mo_shi", 160.0, "制冷")]))
+            st_cool = analyze_from_sqlite(db_cool)["comfort_alerts"]["study_1105"]
+            self.assertEqual((st_cool["status"], st_cool["alert"], st_cool["sustained_ge_threshold_min"], st_cool["max_sustained_ge_threshold_min"], st_cool["latest_deficit_C"]), ("OK", False, 0.0, 40.0, 3.0))
+            with mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(cli_main(["--db", str(db_cool), "--precheck-anomaly"]), 2)
+
+            # 3) Unavailable at min 160 -> latest None, sustained 0.0, OK, exit 2
+            db_tail = d / "tail.sqlite"
+            _create_mini_recorder_db(db_tail, _comfort_base(180, [_row("sensor.ci_wo_wen_du", 160.0, "unavailable")]))
+            st_tail = analyze_from_sqlite(db_tail)["comfort_alerts"]["study_1105"]
+            self.assertEqual((st_tail["status"], st_tail["alert"], st_tail["sustained_ge_threshold_min"], st_tail["max_sustained_ge_threshold_min"], st_tail["latest_deficit_C"]), ("OK", False, 0.0, 40.0, None))
+            with mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(cli_main(["--db", str(db_tail), "--precheck-anomaly"]), 2)
+
+            # 4) Recovery at exact window end (25.0 vs 26.0 -> deficit 1.0) -> OK, exit 2
+            db_end = d / "end.sqlite"
+            _create_mini_recorder_db(db_end, _comfort_base(180, [_row("sensor.ci_wo_wen_du", 180.0, "25.0")]))
+            st_end = analyze_from_sqlite(db_end)["comfort_alerts"]["study_1105"]
+            self.assertEqual((st_end["status"], st_end["alert"], st_end["sustained_ge_threshold_min"], st_end["max_sustained_ge_threshold_min"], st_end["latest_deficit_C"]), ("OK", False, 0.0, 60.0, 1.0))
+            with mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(cli_main(["--db", str(db_end), "--precheck-anomaly"]), 2)
+
+            # 5) Missing heating mode -> PE_UNEXCITED, exit 2
+            db_miss = d / "missingmode.sqlite"
+            _create_mini_recorder_db(db_miss, _comfort_base(180, [], include_mode=False))
+            st_miss = analyze_from_sqlite(db_miss)["comfort_alerts"]["study_1105"]
+            self.assertEqual((st_miss["status"], st_miss["alert"], st_miss["latest_deficit_C"]), (PEStatus.PE_UNEXCITED.value, False, None))
+            with mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(cli_main(["--db", str(db_miss), "--precheck-anomaly"]), 2)
+
+            # 6) Pre-window raw 'unknown' carry-in preserved across --hours 0.75 (carry2 scenario)
+            db_carry = d / "carry2.sqlite"
+            _create_mini_recorder_db(
+                db_carry,
+                [
+                    r for r in _comfort_base(
+                        180,
+                        [
+                            _row("sensor.1105_zu_mu_biao_wen_du_1113", 130.0, "unknown"),
+                            _row("sensor.ci_wo_wen_du", 136.0, "23.0"),
+                        ],
+                    )
+                    if not (r[0] == "sensor.1105_zu_mu_biao_wen_du_1113" and r[1] > t0 + 130.0 * 60.0)
+                ],
+            )
+            st_carry = analyze_from_sqlite(db_carry, hours=0.75)["comfort_alerts"]["study_1105"]
+            self.assertEqual((st_carry["status"], st_carry["alert"], st_carry["steady_duration_min"]), (PEStatus.PE_UNEXCITED.value, False, 0.0))
+            with mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(cli_main(["--db", str(db_carry), "--hours", "0.75", "--precheck-anomaly"]), 2)
+
+            # 7) Sliding lookbacks (5.01h then 4.99h) past redundant 1143=1 at +60m share origin 12:00 and dedup
+            db_slide = d / "slide2.sqlite"
+            _create_mini_recorder_db(
+                db_slide,
+                _comfort_base(360, [_row("sensor.lian_dong_hou_xuan_yuan_zi_1143", 60.0, "1.0"), _row("sensor.ci_wo_wen_du", 62.0, "23.0")]),
+            )
+            state_slide = d / "slide_state.json"
+            buf_501, buf_499 = io.StringIO(), io.StringIO()
+            with mock.patch("sys.stdout", buf_501):
+                rc_501 = cli_main([
+                    "--db", str(db_slide), "--hours", "5.01", "--precheck-anomaly",
+                    "--state-file", str(state_slide), "--now-cst", "2026-12-16T18:00:00+08:00",
+                ])
+            with mock.patch("sys.stdout", buf_499):
+                rc_499 = cli_main([
+                    "--db", str(db_slide), "--hours", "4.99", "--precheck-anomaly",
+                    "--state-file", str(state_slide), "--now-cst", "2026-12-16T18:00:00+08:00",
+                ])
+            self.assertEqual(rc_501, 0)
+            self.assertEqual(rc_499, 2)
+            p_501 = json.loads(buf_501.getvalue().strip())
+            p_499 = json.loads(buf_499.getvalue().strip())
+            self.assertEqual([a["fingerprint"] for a in p_501["new_anomalies"]], ["study_undertemp_3c:2026-12-16T12:00:00+08:00"])
+            self.assertEqual(p_499["suppressed_seen_count"], 1)
+            rep_499 = analyze_from_sqlite(db_slide, hours=4.99)
+            self.assertEqual(rep_499["comfort_alerts"]["study_1105"]["episode_start_cst"], "2026-12-16T12:00:00+08:00")
+            self.assertEqual(rep_499["comfort_alerts"]["study_1105"]["steady_duration_min"], 240.0)
+
 
 class PrecheckAndAnomaliesTest(unittest.TestCase):
     """Verify evaluate_anomalies across all 5 kinds and CLI --precheck-anomaly state/TTL handling."""
 
-    def test_always_run_hour_short_circuits_before_acquisition(self) -> None:
+    def test_always_run_hour_short_circuits_without_touching_source_or_state(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             missing_db = Path(tmp) / "definitely_missing.sqlite"
+            state_file = Path(tmp) / "seen.json"
+            original_state = '{"seen":{"existing":1797400000.0}}'
+            state_file.write_text(original_state, encoding="utf-8")
             out_buf = io.StringIO()
-            with mock.patch("tools.hvac_afdd.__main__.analyze_from_sqlite") as mock_sql:
-                with mock.patch("tools.hvac_afdd.__main__.analyze_from_r2_live") as mock_r2:
-                    with mock.patch("sys.stdout", out_buf):
-                        rc = cli_main([
-                            "--precheck-anomaly",
-                            "--always-run-hour",
-                            "7",
-                            "--now-cst",
-                            "2026-12-17T07:30:00+08:00",
-                            "--db",
-                            str(missing_db),
-                        ])
+            with mock.patch("sys.stdout", out_buf):
+                rc = cli_main([
+                    "--precheck-anomaly",
+                    "--always-run-hour",
+                    "7",
+                    "--now-cst",
+                    "2026-12-17T07:30:00+08:00",
+                    "--db",
+                    str(missing_db),
+                    "--state-file",
+                    str(state_file),
+                ])
             self.assertEqual(rc, 0)
-            mock_sql.assert_not_called()
-            mock_r2.assert_not_called()
             payload = json.loads(out_buf.getvalue().strip())
             self.assertTrue(payload["trigger"])
             self.assertEqual(payload["reason"], "always_run_hour")
             self.assertEqual(payload["hour_cst"], 7)
             self.assertEqual(payload["new_anomalies"], [])
+            self.assertEqual(state_file.read_text(encoding="utf-8"), original_state)
+
+    def test_path_collision_symlink_and_output_failure_do_not_corrupt_state(self) -> None:
+        t0 = datetime.datetime(2026, 12, 17, 0, 30, 0, tzinfo=CST).timestamp()
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            db_fault = d / "fault.sqlite"
+            _create_mini_recorder_db(
+                db_fault,
+                list(_clean_watchdog_rows(t0, duration_min=30))
+                + [("sensor.xin_feng_ji_zhuang_tai_ma", t0 + 300.0, "0x9104", None)],
+            )
+            db_bytes = db_fault.read_bytes()
+
+            # 1) --state-file == --db (exact & parent/./alias) -> exit 1, DB untouched
+            with mock.patch("sys.stderr", io.StringIO()):
+                rc_same = cli_main(["--precheck-anomaly", "--db", str(db_fault), "--state-file", str(db_fault)])
+                rc_norm = cli_main(["--precheck-anomaly", "--db", str(db_fault), "--state-file", str(d / "." / "fault.sqlite")])
+            self.assertEqual((rc_same, rc_norm), (1, 1))
+            self.assertEqual(db_fault.read_bytes(), db_bytes)
+
+            # 2) --state-file == --out on forced hour -> exit 1, existing state intact
+            alias_state = d / "alias.json"
+            alias_orig = '{"seen":{"keep":1797400000.0}}'
+            alias_state.write_text(alias_orig, encoding="utf-8")
+            with mock.patch("sys.stderr", io.StringIO()):
+                rc_alias = cli_main([
+                    "--precheck-anomaly", "--always-run-hour", "7", "--now-cst", "2026-12-17T07:00:00+08:00",
+                    "--state-file", str(alias_state), "--out", str(alias_state),
+                ])
+            self.assertEqual(rc_alias, 1)
+            self.assertEqual(alias_state.read_text(encoding="utf-8"), alias_orig)
+
+            # 3) Symlink --state-file or --out -> exit 1, symlink & target intact
+            tgt = d / "real_target.json"
+            tgt.write_text("preserve", encoding="utf-8")
+            lnk_state = d / "link_state.json"
+            lnk_state.symlink_to(tgt)
+            with mock.patch("sys.stderr", io.StringIO()):
+                rc_lnk1 = cli_main(["--precheck-anomaly", "--db", str(db_fault), "--state-file", str(lnk_state)])
+                rc_lnk2 = cli_main(["--precheck-anomaly", "--db", str(db_fault), "--out", str(lnk_state)])
+            self.assertEqual((rc_lnk1, rc_lnk2), (1, 1))
+            self.assertTrue(lnk_state.is_symlink())
+            self.assertEqual(tgt.read_text(encoding="utf-8"), "preserve")
+
+            # 4) Failed output delivery (both existing dir and post-analysis write failure) preserves lost.json; retry exits 0
+            lost_state = d / "lost.json"
+            out_dir = d / "existing_out_dir"
+            out_dir.mkdir()
+            blocking_file = d / "not_a_dir"
+            blocking_file.write_text("block", encoding="utf-8")
+            with mock.patch("sys.stderr", io.StringIO()):
+                rc_dir = cli_main(["--precheck-anomaly", "--db", str(db_fault), "--state-file", str(lost_state), "--out", str(out_dir)])
+                rc_post = cli_main(["--precheck-anomaly", "--db", str(db_fault), "--state-file", str(lost_state), "--out", str(blocking_file / "out.json")])
+            self.assertEqual((rc_dir, rc_post), (1, 1))
+            self.assertFalse(lost_state.exists())
+
+            retry_buf = io.StringIO()
+            with mock.patch("sys.stdout", retry_buf):
+                rc_retry = cli_main(["--precheck-anomaly", "--db", str(db_fault), "--state-file", str(lost_state)])
+            self.assertEqual(rc_retry, 0)
+            self.assertTrue(lost_state.exists())
+            self.assertEqual(json.loads(retry_buf.getvalue().strip())["new_anomalies"][0]["fingerprint"], "new_excitation:1049:0x9104:2026-12-17")
 
     def test_cli_study_threshold_override_triggers_at_lower_threshold(self) -> None:
         t0 = datetime.datetime(2026, 12, 16, 18, 0, 0, tzinfo=CST).timestamp()
@@ -1826,19 +2002,20 @@ class PrecheckAndAnomaliesTest(unittest.TestCase):
                 frozenset({0, 1, 4, 5, 8, 9, 12, 13, 4100, 4101, 4104, 4105, 4108, 4109}),
             )
 
-            # 1) Clean DB without --state-file exits 2 and writes zero state files.
-            rc_clean = cli_main([
-                "--precheck-anomaly",
-                "--now-cst",
-                "2026-12-17T06:00:00+08:00",
-                "--db",
-                str(db_clean),
-                "--out",
-                str(out_file),
-            ])
+            # 1) Clean DB without --state-file exits 2 and writes zero files in directory.
+            entries_before = sorted(p.name for p in tmp_dir.iterdir())
+            buf_clean = io.StringIO()
+            with mock.patch("sys.stdout", buf_clean):
+                rc_clean = cli_main([
+                    "--precheck-anomaly",
+                    "--now-cst",
+                    "2026-12-17T06:00:00+08:00",
+                    "--db",
+                    str(db_clean),
+                ])
             self.assertEqual(rc_clean, 2)
-            self.assertFalse(state_file.exists())
-            res_clean = json.loads(out_file.read_text(encoding="utf-8"))
+            self.assertEqual(sorted(p.name for p in tmp_dir.iterdir()), entries_before)
+            res_clean = json.loads(buf_clean.getvalue().strip())
             self.assertFalse(res_clean["trigger"])
             self.assertEqual(res_clean["reason"], "no_new_anomalies")
             self.assertEqual(res_clean["new_anomalies"], [])
@@ -1866,11 +2043,11 @@ class PrecheckAndAnomaliesTest(unittest.TestCase):
             )
             self.assertTrue(state_file.exists())
 
-            # 3) Repeat within 24h TTL exits 2 (suppressed).
+            # 3) Exact 86399s within 24h TTL exits 2 (suppressed).
             rc_2 = cli_main([
                 "--precheck-anomaly",
                 "--now-cst",
-                "2026-12-17T12:00:00+08:00",
+                "2026-12-18T05:59:59+08:00",
                 "--db",
                 str(db_defrost),
                 "--state-file",
@@ -1887,7 +2064,7 @@ class PrecheckAndAnomaliesTest(unittest.TestCase):
             rc_new = cli_main([
                 "--precheck-anomaly",
                 "--now-cst",
-                "2026-12-17T14:00:00+08:00",
+                "2026-12-18T05:59:59+08:00",
                 "--db",
                 str(db_second),
                 "--state-file",
@@ -1903,11 +2080,11 @@ class PrecheckAndAnomaliesTest(unittest.TestCase):
             )
             self.assertEqual(res_new["suppressed_seen_count"], 1)
 
-            # 5) Advancing past 24h TTL exits 0 again for expired fingerprints.
+            # 5) Exact 86400s boundary expires 0x9104 and triggers again while 0xB104 stays within TTL.
             rc_exp = cli_main([
                 "--precheck-anomaly",
                 "--now-cst",
-                "2026-12-18T15:00:00+08:00",
+                "2026-12-18T06:00:00+08:00",
                 "--db",
                 str(db_defrost),
                 "--state-file",
@@ -1923,9 +2100,39 @@ class PrecheckAndAnomaliesTest(unittest.TestCase):
                 ["new_excitation:1049:0x9104:2026-12-17"],
             )
 
-    def test_evaluate_anomalies_covers_all_five_categories_and_excitations(self) -> None:
+    def test_evaluate_anomalies_real_biased_p95_format_noop_and_five_categories(self) -> None:
         t0 = datetime.datetime(2026, 12, 17, 1, 0, 0, tzinfo=CST).timestamp()
         with tempfile.TemporaryDirectory() as tmp:
+            # 1) Normalization: 1134 changing '1' -> '1.0' only must NOT emit new_excitation (exit 2).
+            db_fmt = Path(tmp) / "format_norm.sqlite"
+            rows_fmt = _clean_watchdog_rows(
+                t0,
+                duration_min=30,
+                extra_rows=[("sensor.tong_dao_yuan_zi_1134", t0 + 300.0, "1.0", None)],
+            )
+            _create_mini_recorder_db(db_fmt, rows_fmt)
+            rep_fmt = analyze_from_sqlite(db_fmt)
+            self.assertEqual(evaluate_anomalies(rep_fmt), [])
+            with mock.patch("sys.stdout", io.StringIO()):
+                self.assertEqual(cli_main(["--db", str(db_fmt), "--precheck-anomaly"]), 2)
+
+            # 2) Real biased 1162 probe in SQLite verifies abs_p95 & summary string without fabricated keys.
+            db_bias = Path(tmp) / "bias.sqlite"
+            rows_bias = [
+                (eid, ts, "0" if eid == "sensor.di_ce_bao_he_wen_du_1162" else st, attrs)
+                for eid, ts, st, attrs in _clean_watchdog_rows(t0, duration_min=30)
+            ]
+            _create_mini_recorder_db(db_bias, rows_bias)
+            rep_bias = analyze_from_sqlite(db_bias)
+            expected_p95 = rep_bias["residuals"]["r410a_low_active_1162_1163"]["abs_p95"]
+            self.assertGreater(expected_p95, 0.5)
+            bias_anoms = {a["fingerprint"]: a for a in evaluate_anomalies(rep_bias)}
+            self.assertIn("residual:r410a_low_active", bias_anoms)
+            self.assertEqual(bias_anoms["residual:r410a_low_active"]["details"]["abs_p95"], expected_p95)
+            self.assertEqual(bias_anoms["residual:r410a_low_active"]["details"]["p95_bar"], expected_p95)
+            self.assertIn(f"P95={expected_p95} bar", bias_anoms["residual:r410a_low_active"]["summary"])
+
+            # 3) Word/channel excitations in SQLite.
             db_exc = Path(tmp) / "excitations.sqlite"
             rows_exc = _clean_watchdog_rows(
                 t0,
@@ -1975,7 +2182,6 @@ class PrecheckAndAnomaliesTest(unittest.TestCase):
                 }
             ],
             "residuals": {
-                "r410a_low_active_1162_1163": {"status": "FAIL", "abs_p95_bar": 0.42},
                 "humidity_ratio_1045_std_patm": {"status": "FAIL", "abs_mae": 0.8},
                 "dew_point_residuals_C": {"1085_ciwo": {"status": "FAIL", "abs_mae": 0.9}},
                 "anti_condensation_margins": {
@@ -2002,7 +2208,6 @@ class PrecheckAndAnomaliesTest(unittest.TestCase):
                 "residual:anti_condensation:1105_shufang",
                 "residual:psychrometric_dew_point_1085_ciwo",
                 "residual:psychrometric_humidity_ratio_1045",
-                "residual:r410a_low_active",
                 "study_undertemp_3c:2026-12-17T01:00:00+08:00",
             ]),
         )

@@ -1670,15 +1670,26 @@ def _compute_pe_coverage(dataset: AcquiredDataset, bit12_samples: Sequence[dict[
     })
     mirror_1069_pe = PEStatus.EXCITED.value if non_36_days else PEStatus.PE_UNEXCITED.value
 
-    channel_details = {eid: _distinct(eid) for eid in CHANNEL_WORD_ENTITIES}
+    def _norm_chan(text: str | None, numeric: float | None = None) -> str | None:
+        return _normalize_channel_word(text, numeric)
+
+    channel_details = {
+        eid: sorted({
+            norm
+            for s in dataset.series.get(eid, ())
+            if s.ts >= dataset.window_start_ts
+            and (norm := _norm_chan(s.state_text, s.numeric)) is not None
+        })
+        for eid in CHANNEL_WORD_ENTITIES
+    }
     non_one_days_by_entity: dict[str, list[str]] = {}
     for eid in CHANNEL_WORD_ENTITIES:
         n1_days = sorted({
             day_cst(s.ts)
             for s in dataset.series.get(eid, ())
             if s.ts >= dataset.window_start_ts
-            and s.state_text not in (None, "", "unavailable", "unknown")
-            and not (s.state_text == "1" or (s.numeric is not None and abs(s.numeric - 1.0) <= 1e-6))
+            and (norm := _norm_chan(s.state_text, s.numeric)) is not None
+            and norm != "1"
         })
         if n1_days:
             non_one_days_by_entity[eid] = n1_days
@@ -2096,27 +2107,57 @@ def _weighted_median(weighted_vals: Sequence[tuple[float, float]]) -> float | No
     return valid[-1][0]
 
 
-def _causal_origin_at_window_start(
+def _normalize_channel_word(text: str | None, numeric: float | None = None) -> str | None:
+    """Normalize channel-word representations so '1' and '1.0' compare equal."""
+    if text in (None, "", "unavailable", "unknown"):
+        return None
+    if numeric is not None and math.isfinite(numeric):
+        val = float(numeric)
+    else:
+        cleaned = str(text).strip()
+        try:
+            val = float(cleaned)
+        except ValueError:
+            return cleaned
+        if not math.isfinite(val):
+            return cleaned
+    if abs(val - round(val)) <= 1e-6:
+        return str(int(round(val)))
+    return f"{val:g}"
+
+
+def _collapse_raw_runs(
+    pts: Sequence[tuple[float, Any]],
+    norm_fn: Any,
+) -> list[tuple[float, Any]]:
+    """Collapse consecutive duplicate state rows while keeping earliest run timestamp."""
+    out: list[tuple[float, Any]] = []
+    prev_norm: Any = object()
+    for ts, val in pts:
+        cur_norm = norm_fn(val)
+        if out and cur_norm == prev_norm:
+            continue
+        out.append((ts, val))
+        prev_norm = cur_norm
+    return out
+
+
+def _causal_origin_for_episode(
     ep_start: float,
-    window_start_ts: float,
+    seg_start_ts: float,
     ts_home_raw: Sequence[float],
     ts_mode_raw: Sequence[float],
     ts_1143_raw: Sequence[float],
 ) -> float:
-    """Recover true episode origin before window_start_ts when carry-in state started earlier."""
-    if abs(ep_start - window_start_ts) > 1.0:
+    """Recover true pre-segment episode origin when state carry-in predates segment start."""
+    if abs(ep_start - seg_start_ts) > 1.0:
         return ep_start
     candidates: list[float] = []
-    for ts_arr in (ts_home_raw, ts_1143_raw):
+    for ts_arr in (ts_home_raw, ts_mode_raw, ts_1143_raw):
         idx = bisect.bisect_right(ts_arr, ep_start) - 1
-        if idx < 0 or ts_arr[idx] >= window_start_ts:
+        if idx < 0:
             return ep_start
         candidates.append(float(ts_arr[idx]))
-    idx_mode = bisect.bisect_right(ts_mode_raw, ep_start) - 1
-    if idx_mode >= 0:
-        if ts_mode_raw[idx_mode] >= window_start_ts:
-            return ep_start
-        candidates.append(float(ts_mode_raw[idx_mode]))
     return max(candidates) if candidates else ep_start
 
 
@@ -2126,9 +2167,18 @@ def _compute_comfort_alerts(
     study_threshold_c: float = DEFAULT_STUDY_UNDERTEMP_THRESHOLD_C,
 ) -> dict[str, Any]:
     """Evaluate steady-state home-heating zone temperature deficits after 2h warmup."""
-    home_raw = _raw_state_pts(dataset, CORE_ENTITIES["home_mode_1034"])
-    mode_raw = _raw_state_pts(dataset, CORE_ENTITIES["run_mode_1041"])
-    h143_raw = _num_pts(dataset, CORE_ENTITIES["hydronic_1143"])
+    home_raw = _collapse_raw_runs(
+        _raw_state_pts(dataset, CORE_ENTITIES["home_mode_1034"]),
+        lambda s: None if s in (None, "", "unavailable", "unknown") else str(s).strip(),
+    )
+    mode_raw = _collapse_raw_runs(
+        _raw_state_pts(dataset, CORE_ENTITIES["run_mode_1041"]),
+        lambda s: None if s in (None, "", "unavailable", "unknown") else str(s).strip(),
+    )
+    h143_raw = _collapse_raw_runs(
+        _num_pts(dataset, CORE_ENTITIES["hydronic_1143"]),
+        lambda v: None if (v is None or not math.isfinite(float(v))) else (1 if float(v) >= 0.5 else 0),
+    )
 
     ts_home_raw = [p[0] for p in home_raw]
     v_home_raw = [p[1] for p in home_raw]
@@ -2142,7 +2192,7 @@ def _compute_comfort_alerts(
         if hm != "on":
             return False
         mode = _val_at(ts_mode_raw, v_mode_raw, t)
-        if mode not in ("制热", "2", None):
+        if mode not in ("制热", "2"):
             return False
         v143 = _val_at(ts_1143_raw, v_1143_raw, t)
         return v143 is not None and v143 >= 0.5
@@ -2164,9 +2214,9 @@ def _compute_comfort_alerts(
                 else:
                     raw_active.append((a, b))
         for ep_start, ep_end in raw_active:
-            ep_origin = _causal_origin_at_window_start(
+            ep_origin = _causal_origin_for_episode(
                 ep_start,
-                dataset.window_start_ts,
+                seg.start_ts,
                 ts_home_raw,
                 ts_mode_raw,
                 ts_1143_raw,
@@ -2175,6 +2225,8 @@ def _compute_comfort_alerts(
             if ep_end > ss_start + 1e-6:
                 steady_episodes.append((ep_origin, ss_start, ep_end))
 
+    t_end = float(dataset.window_end_ts)
+    active_at_end = _is_active_at(t_end)
     zones_out: dict[str, Any] = {}
     for z in ZONES:
         temp_raw = _num_pts(dataset, z.temp_entity)
@@ -2206,7 +2258,6 @@ def _compute_comfort_alerts(
         clean_sec = 0.0
         weighted_deficits: list[tuple[float, float]] = []
         max_deficit: float | None = None
-        latest_deficit: float | None = None
         latest_ts: float | None = None
         latest_ep_origin: float | None = None
         cur_streak_sec = 0.0
@@ -2234,7 +2285,6 @@ def _compute_comfort_alerts(
                 clean_sec += dt
                 weighted_deficits.append((deficit, dt))
                 max_deficit = deficit if max_deficit is None else max(max_deficit, deficit)
-                latest_deficit = deficit
                 latest_ts = p1
                 latest_ep_origin = ep_origin
                 if deficit >= float(study_threshold_c) - 1e-9:
@@ -2244,24 +2294,36 @@ def _compute_comfort_alerts(
                     cur_streak_sec = 0.0
             prev_c1 = c1
 
+        end_temp = _val_at(ts_t, v_t, t_end)
+        end_sp = _val_at(ts_sp, v_sp, t_end)
+        end_masked = any((a - 1e-6) <= t_end <= (b + 1e-6) for a, b in z_masks)
+        end_valid = (end_temp is not None) and (end_sp is not None) and (not end_masked)
+        end_deficit: float | None = (float(end_sp) - float(end_temp)) if end_valid else None
+        end_in_steady = bool(active_at_end and end_valid and clean_spans and abs(clean_spans[-1][2] - t_end) <= 1e-6)
+        trailing_streak_sec = (
+            cur_streak_sec
+            if (end_in_steady and end_deficit is not None and end_deficit >= float(study_threshold_c) - 1e-9)
+            else 0.0
+        )
+
         ref_temp_c: float | None = None
         if z.group_base_addr == 1105 and z.ref_temp_entities:
             ref_pts = _valid_num_pts(dataset, z.ref_temp_entities[0])
             if ref_pts:
                 ref_ts = [p[0] for p in ref_pts]
                 ref_vals = [p[1] for p in ref_pts]
-                ref_lookup_t = latest_ts if latest_ts is not None else dataset.window_end_ts
+                ref_lookup_t = t_end if end_in_steady else (latest_ts if latest_ts is not None else t_end)
                 rv = _val_at(ref_ts, ref_vals, ref_lookup_t)
                 if rv is not None:
                     ref_temp_c = round(float(rv), 2)
 
         ep_cst = (
-            format_cst(latest_ep_origin)
-            if latest_ep_origin is not None
+            format_cst(clean_spans[-1][0])
+            if clean_spans
             else (format_cst(steady_episodes[-1][0]) if steady_episodes else None)
         )
         steady_min = round(clean_sec / 60.0, 2)
-        if clean_sec < 1800.0 - 1e-6 or latest_deficit is None or latest_ep_origin is None:
+        if clean_sec < 1800.0 - 1e-6 or latest_ep_origin is None:
             entry: dict[str, Any] = {
                 "zone_id": z.zone_id.value,
                 "physical_room_cn": z.physical_room_cn,
@@ -2274,15 +2336,18 @@ def _compute_comfort_alerts(
                 "max_deficit_C": None,
                 "latest_deficit_C": None,
                 "sustained_ge_threshold_min": 0.0,
-                "max_sustained_ge_threshold_min": 0.0,
+                "max_sustained_ge_threshold_min": round(max_streak_sec / 60.0, 2),
             }
         else:
             med_def = _weighted_median(weighted_deficits)
             is_study = z.group_base_addr == 1105
             is_alert = bool(
                 is_study
-                and cur_streak_sec >= 1800.0 - 1e-6
-                and latest_deficit >= float(study_threshold_c) - 1e-9
+                and active_at_end
+                and end_in_steady
+                and trailing_streak_sec >= 1800.0 - 1e-6
+                and end_deficit is not None
+                and end_deficit >= float(study_threshold_c) - 1e-9
             )
             entry = {
                 "zone_id": z.zone_id.value,
@@ -2294,8 +2359,8 @@ def _compute_comfort_alerts(
                 "steady_duration_min": steady_min,
                 "median_deficit_C": round(float(med_def), 2) if med_def is not None else None,
                 "max_deficit_C": round(float(max_deficit), 2) if max_deficit is not None else None,
-                "latest_deficit_C": round(float(latest_deficit), 2),
-                "sustained_ge_threshold_min": round(cur_streak_sec / 60.0, 2),
+                "latest_deficit_C": round(float(end_deficit), 2) if end_deficit is not None else None,
+                "sustained_ge_threshold_min": round(trailing_streak_sec / 60.0, 2),
                 "max_sustained_ge_threshold_min": round(max_streak_sec / 60.0, 2),
             }
         if z.group_base_addr == 1105 and z.ref_temp_entities:
@@ -2414,12 +2479,13 @@ def evaluate_anomalies(report: dict[str, Any]) -> list[dict[str, Any]]:
     ):
         entry = res.get(key)
         if isinstance(entry, dict) and entry.get("status") == FPTStatus.FAIL.value:
+            p95 = entry.get("abs_p95") if entry.get("abs_p95") is not None else entry.get("abs_p95_bar")
             _add(
                 "residual_fail",
                 f"residual:r410a_{side}",
                 "error",
-                f"R410A saturation residual FAIL on {key} (P95={entry.get('abs_p95_bar')} bar).",
-                {"key": key, "abs_p95_bar": entry.get("abs_p95_bar")},
+                f"R410A saturation residual FAIL on {key} (P95={p95} bar).",
+                {"key": key, "abs_p95": p95, "p95_bar": p95},
             )
     for key, side in (
         ("humidity_ratio_1045_std_patm", "humidity_ratio_1045"),
@@ -2558,7 +2624,9 @@ def evaluate_anomalies(report: dict[str, Any]) -> list[dict[str, Any]]:
             emitted_ch = False
             if isinstance(distinct_by_e, dict):
                 for eid, vals in sorted(distinct_by_e.items()):
-                    if isinstance(vals, list) and any(str(v) != "1" for v in vals):
+                    if isinstance(vals, list) and any(
+                        _normalize_channel_word(str(v)) not in (None, "1") for v in vals
+                    ):
                         emitted_ch = True
                         _add(
                             "new_excitation",

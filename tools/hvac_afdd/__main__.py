@@ -115,6 +115,10 @@ def _load_seen_state(path: Path) -> dict[str, float]:
 
 
 def _save_seen_state_atomic(path: Path, seen: dict[str, float]) -> None:
+    if path.is_symlink():
+        raise ValueError(f"--state-file must not be a symlink: {path}")
+    if path.exists() and path.is_dir():
+        raise ValueError(f"--state-file points to an existing directory: {path}")
     path.parent.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(
         {"seen": dict(sorted(seen.items()))},
@@ -138,14 +142,77 @@ def _save_seen_state_atomic(path: Path, seen: dict[str, float]) -> None:
         raise
 
 
+def _paths_overlap(a: Path, b: Path) -> bool:
+    norm_a = os.path.abspath(os.path.normpath(str(a)))
+    norm_b = os.path.abspath(os.path.normpath(str(b)))
+    if norm_a == norm_b:
+        return True
+    if a.resolve(strict=False) == b.resolve(strict=False):
+        return True
+    if a.exists() and b.exists():
+        try:
+            return os.path.samefile(a, b)
+        except OSError:
+            return False
+    return False
+
+
+def _validate_io_paths(args: argparse.Namespace) -> None:
+    write_targets: list[tuple[str, Path]] = []
+    for flag, path in (("--state-file", args.state_file), ("--out", args.out)):
+        if path is None:
+            continue
+        if path.is_symlink():
+            raise ValueError(f"{flag} must not be a symlink: {path}")
+        if path.exists() and path.is_dir():
+            raise ValueError(f"{flag} points to an existing directory: {path}")
+        write_targets.append((flag, path))
+
+    if args.state_file is not None and args.out is not None and _paths_overlap(args.state_file, args.out):
+        raise ValueError(f"--state-file and --out must not collide: {args.state_file} vs {args.out}")
+
+    read_inputs: list[tuple[str, Path]] = [
+        (flag, path)
+        for flag, path in (
+            ("--db", args.db),
+            ("--whole-home-db", args.whole_home_db),
+            ("--fc03", args.fc03),
+        )
+        if path is not None
+    ]
+    for w_flag, w_path in write_targets:
+        for r_flag, r_path in read_inputs:
+            if _paths_overlap(w_path, r_path):
+                raise ValueError(f"{w_flag} must not collide with {r_flag}: {w_path} vs {r_path}")
+
+
 def _write_output(payload: str, out_path: Path | None, *, append_newline: bool) -> None:
     if out_path is not None:
+        if out_path.is_symlink():
+            raise ValueError(f"--out must not be a symlink: {out_path}")
+        if out_path.exists() and out_path.is_dir():
+            raise ValueError(f"--out points to an existing directory: {out_path}")
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_text(payload + ("\n" if append_newline else ""), encoding="utf-8")
+        text = payload + ("\n" if append_newline else "")
+        fd, tmp_name = tempfile.mkstemp(prefix=f".{out_path.name}.", suffix=".tmp", dir=str(out_path.parent))
+        tmp_path = Path(tmp_name)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(text)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, out_path)
+        except Exception:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise
     else:
         sys.stdout.write(payload)
         if append_newline:
             sys.stdout.write("\n")
+        sys.stdout.flush()
 
 
 def _run_precheck(args: argparse.Namespace) -> int:
@@ -153,6 +220,7 @@ def _run_precheck(args: argparse.Namespace) -> int:
         raise ValueError(f"--study-threshold must be positive finite, got {args.study_threshold!r}")
     if args.always_run_hour is not None and not (0 <= args.always_run_hour <= 23):
         raise ValueError(f"--always-run-hour must be in 0..23, got {args.always_run_hour!r}")
+    _validate_io_paths(args)
     now_dt = _resolve_now_cst(args.now_cst)
 
     # Short-circuit BEFORE any DB/SSH/acquisition work when CST hour matches --always-run-hour.
@@ -196,11 +264,6 @@ def _run_precheck(args: argparse.Namespace) -> int:
     new_anomalies = [a for a in anomalies if a["fingerprint"] not in active_seen]
     suppressed_seen_count = len(anomalies) - len(new_anomalies)
 
-    if args.state_file is not None:
-        for item in new_anomalies:
-            active_seen[item["fingerprint"]] = float(now_ts)
-        _save_seen_state_atomic(args.state_file, active_seen)
-
     if new_anomalies:
         out_obj = {
             "trigger": True,
@@ -208,17 +271,25 @@ def _run_precheck(args: argparse.Namespace) -> int:
             "new_anomalies": new_anomalies,
             "suppressed_seen_count": suppressed_seen_count,
         }
-        _write_output(serialize_report(out_obj, compact=True), args.out, append_newline=True)
-        return 0
+        rc = 0
+    else:
+        out_obj = {
+            "trigger": False,
+            "reason": "no_new_anomalies",
+            "new_anomalies": [],
+            "suppressed_seen_count": suppressed_seen_count,
+        }
+        rc = 2
 
-    out_obj = {
-        "trigger": False,
-        "reason": "no_new_anomalies",
-        "new_anomalies": [],
-        "suppressed_seen_count": suppressed_seen_count,
-    }
+    # Deliver and flush output BEFORE committing seen-state so output errors never drop anomalies.
     _write_output(serialize_report(out_obj, compact=True), args.out, append_newline=True)
-    return 2
+
+    if args.state_file is not None:
+        for item in new_anomalies:
+            active_seen[item["fingerprint"]] = float(now_ts)
+        _save_seen_state_atomic(args.state_file, active_seen)
+
+    return rc
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -244,6 +315,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error("--study-threshold must be a positive finite number")
     if args.always_run_hour is not None and not (0 <= args.always_run_hour <= 23):
         parser.error("--always-run-hour must be between 0 and 23")
+    try:
+        _validate_io_paths(args)
+    except ValueError as exc:
+        parser.error(str(exc))
 
     if args.r2_live:
         try:

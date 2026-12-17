@@ -6,6 +6,7 @@ import csv
 import datetime
 import gzip
 import json
+import math
 import re
 import sqlite3
 import subprocess
@@ -57,6 +58,13 @@ _PRE_WINDOW_CARRY_ENTITIES: tuple[str, ...] = (
     *OCCUPANCY_SENSOR_ROOMS.keys(),
     *(z.climate_entity_legacy for z in ZONES),
     *(z.setpoint_entity for z in ZONES),
+    *(z.temp_entity for z in ZONES),
+)
+
+_EPISODE_ORIGIN_ENTITIES: tuple[str, ...] = (
+    CORE_ENTITIES["home_mode_1034"],
+    CORE_ENTITIES["run_mode_1041"],
+    CORE_ENTITIES["hydronic_1143"],
 )
 
 _SSH_HOST_RE = re.compile(r"\A(?:[A-Za-z0-9][A-Za-z0-9_.-]*@)?[A-Za-z0-9][A-Za-z0-9._-]*\Z")
@@ -84,6 +92,7 @@ _R2_LIVE_SCRIPT = r'''
 import datetime
 import gzip
 import json
+import math
 import os
 import sqlite3
 import sys
@@ -96,7 +105,26 @@ params = json.loads(sys.stdin.read())
 hours = float(params["hours"])
 target_eids = list(params["target_eids"])
 pre_eids = list(params["pre_eids"])
+origin_eids = set(params.get("origin_eids", []))
+hydronic_eid = str(params.get("hydronic_eid", ""))
 event_types = list(params["event_types"])
+
+
+def _norm_origin(eid, state):
+    if state is None:
+        return None
+    s = str(state).strip()
+    if not s or s in ("unavailable", "unknown"):
+        return None
+    if eid == hydronic_eid:
+        try:
+            v = float(s)
+        except ValueError:
+            return None
+        if not math.isfinite(v):
+            return None
+        return "1" if v >= 0.5 else "0"
+    return s
 
 hvac_registry = []
 extra_hvac_eids = []
@@ -150,15 +178,35 @@ for eid in pre_eids:
     mid = eid_to_mid.get(eid)
     if mid is None:
         continue
-    row = cur.execute(
-        "SELECT metadata_id, last_updated_ts, state, attributes_id "
-        "FROM states WHERE metadata_id=? AND last_updated_ts < ? "
-        "AND state NOT IN ('unavailable', 'unknown') "
-        "ORDER BY last_updated_ts DESC LIMIT 1",
-        (mid, window_start_ts),
-    ).fetchone()
-    if row is not None:
-        pre_rows.append(row)
+    if eid in origin_eids:
+        best = None
+        target_norm = None
+        for row in cur.execute(
+            "SELECT metadata_id, last_updated_ts, state, attributes_id "
+            "FROM states WHERE metadata_id=? AND last_updated_ts < ? "
+            "ORDER BY last_updated_ts DESC",
+            (mid, window_start_ts),
+        ):
+            if best is None:
+                best = row
+                target_norm = _norm_origin(eid, row[2])
+                if target_norm is None:
+                    break
+            elif _norm_origin(eid, row[2]) == target_norm:
+                best = row
+            else:
+                break
+        if best is not None:
+            pre_rows.append(best)
+    else:
+        row = cur.execute(
+            "SELECT metadata_id, last_updated_ts, state, attributes_id "
+            "FROM states WHERE metadata_id=? AND last_updated_ts < ? "
+            "ORDER BY last_updated_ts DESC LIMIT 1",
+            (mid, window_start_ts),
+        ).fetchone()
+        if row is not None:
+            pre_rows.append(row)
 
 combined_rows = pre_rows + state_rows
 attr_ids = sorted({r[3] for r in combined_rows if r[3] is not None})
@@ -493,6 +541,24 @@ def _default_registry_from_states_meta(eid_to_mid: dict[str, int]) -> tuple[dict
     )
 
 
+def _normalize_origin_state(eid: str, state: str | None) -> str | None:
+    """Normalize state value for episode-origin equivalence (merging '1'/'1.0' on 1143)."""
+    if state is None:
+        return None
+    cleaned = str(state).strip()
+    if not cleaned or cleaned in ("unavailable", "unknown"):
+        return None
+    if eid == CORE_ENTITIES["hydronic_1143"]:
+        try:
+            val = float(cleaned)
+        except ValueError:
+            return None
+        if not math.isfinite(val):
+            return None
+        return "1" if val >= 0.5 else "0"
+    return cleaned
+
+
 def _assemble_dataset(
     *,
     source: str,
@@ -600,19 +666,40 @@ def acquire_from_sqlite(
             ).fetchall()
 
         pre_rows: list[tuple[Any, ...]] = []
+        origin_eid_set = set(_EPISODE_ORIGIN_ENTITIES)
         for eid in _PRE_WINDOW_CARRY_ENTITIES:
             mid = eid_to_mid.get(eid)
             if mid is None:
                 continue
-            row = cur.execute(
-                "SELECT metadata_id, last_updated_ts, state, attributes_id "
-                "FROM states WHERE metadata_id=? AND last_updated_ts < ? "
-                "AND state NOT IN ('unavailable', 'unknown') "
-                "ORDER BY last_updated_ts DESC LIMIT 1",
-                (mid, query_start_ts),
-            ).fetchone()
-            if row is not None:
-                pre_rows.append(row)
+            if eid in origin_eid_set:
+                best: tuple[Any, ...] | None = None
+                target_norm: str | None = None
+                for row in cur.execute(
+                    "SELECT metadata_id, last_updated_ts, state, attributes_id "
+                    "FROM states WHERE metadata_id=? AND last_updated_ts < ? "
+                    "ORDER BY last_updated_ts DESC",
+                    (mid, query_start_ts),
+                ):
+                    if best is None:
+                        best = row
+                        target_norm = _normalize_origin_state(eid, row[2])
+                        if target_norm is None:
+                            break
+                    elif _normalize_origin_state(eid, row[2]) == target_norm:
+                        best = row
+                    else:
+                        break
+                if best is not None:
+                    pre_rows.append(best)
+            else:
+                row = cur.execute(
+                    "SELECT metadata_id, last_updated_ts, state, attributes_id "
+                    "FROM states WHERE metadata_id=? AND last_updated_ts < ? "
+                    "ORDER BY last_updated_ts DESC LIMIT 1",
+                    (mid, query_start_ts),
+                ).fetchone()
+                if row is not None:
+                    pre_rows.append(row)
 
         combined_rows = pre_rows + state_rows
         attr_ids = sorted({int(r[3]) for r in combined_rows if r[3] is not None})
@@ -726,6 +813,8 @@ def acquire_from_r2_live(
         "hours": float(hours),
         "target_eids": list(all_required_entity_ids()),
         "pre_eids": list(_PRE_WINDOW_CARRY_ENTITIES),
+        "origin_eids": list(_EPISODE_ORIGIN_ENTITIES),
+        "hydronic_eid": CORE_ENTITIES["hydronic_1143"],
         "event_types": list(_TARGET_EVENT_TYPES),
     }
     remote_cmd = (
