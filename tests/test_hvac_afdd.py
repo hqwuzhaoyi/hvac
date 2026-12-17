@@ -1818,6 +1818,98 @@ class ComfortAlertsTest(unittest.TestCase):
             self.assertEqual(rep_499["comfort_alerts"]["study_1105"]["episode_start_cst"], "2026-12-16T12:00:00+08:00")
             self.assertEqual(rep_499["comfort_alerts"]["study_1105"]["steady_duration_min"], 240.0)
 
+    def test_fpt01_absent_readbacks_verified_landing_wrong_setting_and_censored_via_cli(self) -> None:
+        t0 = datetime.datetime(2026, 12, 16, 12, 0, 0, tzinfo=CST).timestamp()
+
+        def _row(eid: str, mins: float, val: str, attrs: dict[str, object] | None = None) -> tuple[str, float, str, dict[str, object] | None]:
+            return (eid, t0 + 60.0 * mins, val, attrs)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            # Clean baseline without any climate/1062/fan rows, transitioning to away at min 160 (180m window).
+            clean_away_rows = _clean_watchdog_rows(t0, duration_min=180, home_mode="on", hydronic="1")
+            clean_away_rows = [
+                r for r in clean_away_rows
+                if r[0] not in (
+                    "climate.ke_ting_heng_wen_qi",
+                    "climate.zhu_wo_heng_wen_qi",
+                    "climate.ci_wo_heng_wen_qi",
+                    "climate.shu_fang_heng_wen_qi",
+                    "number.zhi_re_gong_shui_she_ding_dian",
+                    "number.xin_feng_feng_su",
+                )
+            ] + [_row("switch.zai_jia_mo_shi", 160.0, "off")]
+
+            # 1) Wholly absent landing readbacks -> FPT-01 UNTESTED, study alert False, CLI exits 2!
+            db_absent = d / "away_absent_readbacks.sqlite"
+            _create_mini_recorder_db(db_absent, clean_away_rows)
+            rep_abs = analyze_from_sqlite(db_absent)
+            self.assertFalse(rep_abs["comfort_alerts"]["study_1105"]["alert"])
+            fpt_abs = {item["test_id"]: item for item in rep_abs["fpt_matrix"]}["FPT-01"]
+            self.assertEqual(fpt_abs["status"], FPTStatus.UNTESTED.value)
+            self.assertEqual(fpt_abs["trials"], 0)
+            self.assertEqual(fpt_abs["missing_evidence_count"], 1)
+            self.assertEqual(fpt_abs["missing_evidence_cst"], ["2026-12-16T14:40:00+08:00"])
+            buf_abs = io.StringIO()
+            with mock.patch("sys.stdout", buf_abs):
+                rc_abs = cli_main(["--db", str(db_absent), "--precheck-anomaly"])
+            self.assertEqual(rc_abs, 2)
+            self.assertFalse(json.loads(buf_abs.getvalue().strip())["trigger"])
+
+            # 2) Valid away landing readbacks at +10s -> FPT-01 PASS, CLI exits 2!
+            db_verified = d / "away_verified.sqlite"
+            verified_rows = list(clean_away_rows) + [
+                _row("number.zhi_re_gong_shui_she_ding_dian", 160.0 + 10.0 / 60.0, "32.0"),
+                _row("number.xin_feng_feng_su", 160.0 + 10.0 / 60.0, "50"),
+                _row("climate.ke_ting_heng_wen_qi", 160.0 + 10.0 / 60.0, "heat", {"temperature": 18.0}),
+                _row("climate.zhu_wo_heng_wen_qi", 160.0 + 10.0 / 60.0, "heat", {"temperature": 18.0}),
+                _row("climate.ci_wo_heng_wen_qi", 160.0 + 10.0 / 60.0, "heat", {"temperature": 18.0}),
+                _row("climate.shu_fang_heng_wen_qi", 160.0 + 10.0 / 60.0, "heat", {"temperature": 18.0}),
+            ]
+            _create_mini_recorder_db(db_verified, verified_rows)
+            fpt_ver = {item["test_id"]: item for item in analyze_from_sqlite(db_verified)["fpt_matrix"]}["FPT-01"]
+            self.assertEqual((fpt_ver["status"], fpt_ver["trials"], fpt_ver["passed"], fpt_ver["missing_evidence_count"]), (FPTStatus.PASS.value, 1, 1, 0))
+            buf_ver = io.StringIO()
+            with mock.patch("sys.stdout", buf_ver):
+                rc_ver = cli_main(["--db", str(db_verified), "--precheck-anomaly"])
+            self.assertEqual(rc_ver, 2)
+            self.assertFalse(json.loads(buf_ver.getvalue().strip())["trigger"])
+
+            # 3) Observed wrong landing setting (1062 still 36.0 at +90s) -> FPT-01 FAIL, CLI exits 0!
+            db_wrong = d / "away_wrong_1062.sqlite"
+            wrong_rows = list(clean_away_rows) + [
+                _row("number.zhi_re_gong_shui_she_ding_dian", 160.0 + 10.0 / 60.0, "36.0"),
+                _row("number.xin_feng_feng_su", 160.0 + 10.0 / 60.0, "50"),
+                _row("climate.ke_ting_heng_wen_qi", 160.0 + 10.0 / 60.0, "heat", {"temperature": 18.0}),
+                _row("climate.zhu_wo_heng_wen_qi", 160.0 + 10.0 / 60.0, "heat", {"temperature": 18.0}),
+                _row("climate.ci_wo_heng_wen_qi", 160.0 + 10.0 / 60.0, "heat", {"temperature": 18.0}),
+                _row("climate.shu_fang_heng_wen_qi", 160.0 + 10.0 / 60.0, "heat", {"temperature": 18.0}),
+            ]
+            _create_mini_recorder_db(db_wrong, wrong_rows)
+            fpt_wrg = {item["test_id"]: item for item in analyze_from_sqlite(db_wrong)["fpt_matrix"]}["FPT-01"]
+            self.assertEqual((fpt_wrg["status"], fpt_wrg["trials"], fpt_wrg["passed"]), (FPTStatus.FAIL.value, 1, 0))
+            buf_wrg = io.StringIO()
+            with mock.patch("sys.stdout", buf_wrg):
+                rc_wrg = cli_main(["--db", str(db_wrong), "--precheck-anomaly"])
+            self.assertEqual(rc_wrg, 0)
+            res_wrg = json.loads(buf_wrg.getvalue().strip())
+            self.assertTrue(res_wrg["trigger"])
+            self.assertEqual([a["fingerprint"] for a in res_wrg["new_anomalies"]], ["fpt_fail:FPT-01:2026-12-16T14:40:00+08:00"])
+
+            # 4) Censored incomplete landing window (<90s before window end) -> FPT-01 UNTESTED, CLI exits 2!
+            db_cens = d / "away_censored.sqlite"
+            cens_rows = [r for r in clean_away_rows if r[0] != "switch.zai_jia_mo_shi" or r[1] == t0] + [
+                _row("switch.zai_jia_mo_shi", 179.5, "off"),
+                _row("number.zhi_re_gong_shui_she_ding_dian", 179.5 + 10.0 / 60.0, "36.0"),
+            ]
+            _create_mini_recorder_db(db_cens, cens_rows)
+            fpt_cens = {item["test_id"]: item for item in analyze_from_sqlite(db_cens)["fpt_matrix"]}["FPT-01"]
+            self.assertEqual((fpt_cens["status"], fpt_cens["trials"], fpt_cens["censored_incomplete_trials"]), (FPTStatus.UNTESTED.value, 0, 1))
+            buf_cens = io.StringIO()
+            with mock.patch("sys.stdout", buf_cens):
+                rc_cens = cli_main(["--db", str(db_cens), "--precheck-anomaly"])
+            self.assertEqual(rc_cens, 2)
+
 
 class PrecheckAndAnomaliesTest(unittest.TestCase):
     """Verify evaluate_anomalies across all 5 kinds and CLI --precheck-anomaly state/TTL handling."""
@@ -1861,10 +1953,10 @@ class PrecheckAndAnomaliesTest(unittest.TestCase):
             )
             db_bytes = db_fault.read_bytes()
 
-            # 1) --state-file == --db (exact & parent/./alias) -> exit 1, DB untouched
+            # 1) --state-file == --db (exact & parent/../alias string) -> exit 1, DB untouched
             with mock.patch("sys.stderr", io.StringIO()):
                 rc_same = cli_main(["--precheck-anomaly", "--db", str(db_fault), "--state-file", str(db_fault)])
-                rc_norm = cli_main(["--precheck-anomaly", "--db", str(db_fault), "--state-file", str(d / "." / "fault.sqlite")])
+                rc_norm = cli_main(["--precheck-anomaly", "--db", str(db_fault), "--state-file", f"{d}/sub/../fault.sqlite"])
             self.assertEqual((rc_same, rc_norm), (1, 1))
             self.assertEqual(db_fault.read_bytes(), db_bytes)
 

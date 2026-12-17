@@ -804,6 +804,12 @@ def _compute_fpt_matrix(
     # Core FPT-01..03 transitions across home_mode_1034 (separated into pre vs post H6 cutover).
     away_checks: list[dict[str, Any]] = []
     home_checks: list[dict[str, Any]] = []
+    away_missing_evidence: list[str] = []
+    home_missing_evidence: list[str] = []
+    away_censored_count = 0
+    home_censored_count = 0
+    fpt03_latencies: list[float | None] = []
+    fpt03_censored_count = 0
     prev_st: str | None = None
     for t, st in zip(ts_home, v_home):
         if t < dataset.window_start_ts:
@@ -811,47 +817,79 @@ def _compute_fpt_matrix(
             continue
         if prev_st is not None and st != prev_st and not _near_restart(t, restart_windows):
             t_chk = t + 90.0
-            s_1062 = _val_at(ts_1062, v_1062, t_chk)
-            s_fan = _val_at(ts_fan, v_fan, t_chk)
-            room_tgts = {eid: _val_at(c_ts, c_v, t_chk) for eid, (c_ts, c_v) in climates.items()}
             window_epoch = "post_h6_cutover" if t >= H6_CUTOVER_TS else "pre_h6_cutover"
             if st == "off":
-                ok = (
-                    s_1062 == 32.0
-                    and s_fan == 50.0
-                    and all(room_tgts.get(z.climate_entity_legacy) == z.away_target_c for z in ZONES)
-                )
-                away_checks.append({
-                    "ts": t,
-                    "cst": format_cst(t),
-                    "epoch": window_epoch,
-                    "passed": ok,
-                    "1062": s_1062,
-                    "fan": s_fan,
-                    "rooms": room_tgts,
-                })
+                if t_chk > dataset.window_end_ts:
+                    away_censored_count += 1
+                else:
+                    s_1062 = _val_at(ts_1062, v_1062, t_chk)
+                    s_fan = _val_at(ts_fan, v_fan, t_chk)
+                    room_tgts = {eid: _val_at(c_ts, c_v, t_chk) for eid, (c_ts, c_v) in climates.items()}
+                    readbacks = (
+                        s_1062,
+                        s_fan,
+                        *(room_tgts.get(z.climate_entity_legacy) for z in ZONES),
+                    )
+                    if not any(v is not None for v in readbacks):
+                        away_missing_evidence.append(format_cst(t))
+                    else:
+                        ok = (
+                            s_1062 == 32.0
+                            and s_fan == 50.0
+                            and all(room_tgts.get(z.climate_entity_legacy) == z.away_target_c for z in ZONES)
+                        )
+                        away_checks.append({
+                            "ts": t,
+                            "cst": format_cst(t),
+                            "epoch": window_epoch,
+                            "passed": ok,
+                            "1062": s_1062,
+                            "fan": s_fan,
+                            "rooms": room_tgts,
+                        })
             elif st == "on":
-                ok = (
-                    s_1062 == 36.0
-                    and s_fan == 75.0
-                    and all(room_tgts.get(z.climate_entity_legacy) == z.home_target_c for z in ZONES)
-                )
                 idx_143 = bisect.bisect_left(ts_1143, t)
                 lat_143: float | None = None
                 for k in range(idx_143, len(ts_1143)):
                     if v_1143[k] >= 0.5:
                         lat_143 = round(ts_1143[k] - t, 1)
                         break
-                home_checks.append({
-                    "ts": t,
-                    "cst": format_cst(t),
-                    "epoch": window_epoch,
-                    "passed": ok,
-                    "1062": s_1062,
-                    "fan": s_fan,
-                    "rooms": room_tgts,
-                    "interlock_1143_latency_sec": lat_143,
-                })
+                if ts_1143:
+                    if lat_143 is not None and lat_143 <= 900.0:
+                        fpt03_latencies.append(lat_143)
+                    elif (t + 900.0) > dataset.window_end_ts:
+                        fpt03_censored_count += 1
+                    else:
+                        fpt03_latencies.append(lat_143)
+                if t_chk > dataset.window_end_ts:
+                    home_censored_count += 1
+                else:
+                    s_1062 = _val_at(ts_1062, v_1062, t_chk)
+                    s_fan = _val_at(ts_fan, v_fan, t_chk)
+                    room_tgts = {eid: _val_at(c_ts, c_v, t_chk) for eid, (c_ts, c_v) in climates.items()}
+                    readbacks = (
+                        s_1062,
+                        s_fan,
+                        *(room_tgts.get(z.climate_entity_legacy) for z in ZONES),
+                    )
+                    if not any(v is not None for v in readbacks):
+                        home_missing_evidence.append(format_cst(t))
+                    else:
+                        ok = (
+                            s_1062 == 36.0
+                            and s_fan == 75.0
+                            and all(room_tgts.get(z.climate_entity_legacy) == z.home_target_c for z in ZONES)
+                        )
+                        home_checks.append({
+                            "ts": t,
+                            "cst": format_cst(t),
+                            "epoch": window_epoch,
+                            "passed": ok,
+                            "1062": s_1062,
+                            "fan": s_fan,
+                            "rooms": room_tgts,
+                            "interlock_1143_latency_sec": lat_143,
+                        })
         prev_st = st
 
     # Last hvac_apply_home_heating trigger timestamps for 30m guard tracking.
@@ -1419,8 +1457,8 @@ def _compute_fpt_matrix(
     active_dp_med = cycling_kpis["active_dp_bar"].get("median")
     bit0_1143_pct = cycling_kpis.get("bit0_1048_zero_sync_when_1143_eq1_pct")
     lat_ok_list = [
-        x["interlock_1143_latency_sec"] is not None and x["interlock_1143_latency_sec"] <= 900.0
-        for x in home_checks
+        lat is not None and lat <= 900.0
+        for lat in fpt03_latencies
     ]
 
     return [
@@ -1431,6 +1469,9 @@ def _compute_fpt_matrix(
             "expected": "1034=0 -> 1062=32.0C, fan=50%, 4 rooms=18.0C within 90s",
             "trials": len(away_checks),
             "passed": sum(1 for x in away_checks if x["passed"]),
+            "censored_incomplete_trials": away_censored_count,
+            "missing_evidence_count": len(away_missing_evidence),
+            "missing_evidence_cst": away_missing_evidence,
             "epoch_split": _epoch_split(away_checks),
             "status": _status_from_trials(away_checks),
             "details": away_checks,
@@ -1442,6 +1483,9 @@ def _compute_fpt_matrix(
             "expected": "1034=1 -> 1062=36.0C, fan=75%, rooms=24/25/26/25C within 90s",
             "trials": len(home_checks),
             "passed": sum(1 for x in home_checks if x["passed"]),
+            "censored_incomplete_trials": home_censored_count,
+            "missing_evidence_count": len(home_missing_evidence),
+            "missing_evidence_cst": home_missing_evidence,
             "epoch_split": _epoch_split(home_checks),
             "status": _status_from_trials(home_checks),
             "details": home_checks,
@@ -1451,10 +1495,11 @@ def _compute_fpt_matrix(
             "name": "1143 Hydronic Interlock Latency after 1034=1",
             "source_ref": "sensor.lian_dong_hou_xuan_yuan_zi_1143",
             "expected": "1143 transitions 0->1 within 15 min (900s) of home heating activation",
-            "trials": len(home_checks),
+            "trials": len(fpt03_latencies),
             "passed": sum(1 for ok in lat_ok_list if ok),
-            "status": FPTStatus.UNTESTED.value if not home_checks else (FPTStatus.PASS.value if all(lat_ok_list) else FPTStatus.FAIL.value),
-            "latencies_sec": [x["interlock_1143_latency_sec"] for x in home_checks],
+            "censored_incomplete_trials": fpt03_censored_count,
+            "status": FPTStatus.UNTESTED.value if not fpt03_latencies else (FPTStatus.PASS.value if all(lat_ok_list) else FPTStatus.FAIL.value),
+            "latencies_sec": fpt03_latencies,
         },
         {
             "test_id": "FPT-04",
