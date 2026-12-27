@@ -1,5 +1,7 @@
 # HVAC Modbus 寄存器说明
 
+[候选寄存器跟踪表](register-candidates.md) 汇总未确认项的观测、反例和验证条件。
+
 ## 2.3.0 四区目标镜像与平均相对湿度
 
 在原有 `hvac_diag_1094`、`hvac_diag_1104`、`hvac_diag_1113`、`hvac_diag_1115` 目标温度实体的属性中查看镜像。
