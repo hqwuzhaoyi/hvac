@@ -368,8 +368,72 @@ class IntegrationTest(unittest.IsolatedAsyncioTestCase):
                 entity = self.entities[f"hvac_diag_{addr}"]
                 self.assertIn(f"{group} 组", entity._attr_name)
                 self.assertAlmostEqual(entity.native_value, expected)
+            self.assertNotIn(f"hvac_diag_{mirror}", self.entities)
+            entity = self.entities[f"hvac_diag_{target}"]
+            attrs = entity.extra_state_attributes
+            self.assertEqual(attrs["mirror_address"], mirror)
+            self.assertEqual(attrs["mirror_temperature_c"], 20)
+            self.assertIs(attrs["mirror_matches"], False)
+            self.co.data = self.client._parse_data({target: 45, mirror: 45})
+            self.assertIs(entity.extra_state_attributes["mirror_matches"], True)
+            self.assertEqual(entity.extra_state_attributes["mirror_temperature_c"], 22.5)
+            for word, copy in ((45, None), (45, 65535), (0, 0), (65535, 45)):
+                self.co.data = self.client._parse_data({target: word, mirror: copy})
+                self.assertTrue(entity.available)
+                self.assertIsNone(entity.extra_state_attributes["mirror_matches"])
+                self.assertIsNone(entity.extra_state_attributes["mirror_temperature_c"])
             self.co.data = self.client._parse_data({mirror: 40})
+            self.assertIsNone(entity.extra_state_attributes["mirror_matches"])
             self.assertFalse(self.entities[f"hvac_diag_{target}"].available)
+
+    async def test_room_snapshot_and_average(self):
+        average = self.entities["hvac_diag_1152"]
+        self.assertFalse(average._attr_entity_registry_enabled_default)
+        self.assertEqual(average._attr_native_unit_of_measurement, "%")
+        self.assertEqual(average.suggested_object_id, "ping_jun_shi_du_hou_xuan_1152")
+        words = {1152: 505, 1094: 43, 1090: 43}
+        for i, group in enumerate((1085, 1095, 1105, 1117)):
+            words.update({group: 201 + i, group + 2: 490 + 10 * i, group + 3: 65526 + i})
+        missing = set()
+
+        async def read(start, count):
+            if start in missing:
+                return []
+            return [words.get(a, 0) for a in range(start, start + count)]
+
+        self.client._connected = True
+        self.client._client = MagicMock(connected=True)
+        self.client.read_registers = read
+        self.co.data = await self.client.read_all_data()
+        for i, room in enumerate(registers.ROOMS):
+            for key, expected in (("temp", 20.1 + i / 10), ("humidity", 49 + i),
+                                  ("dew_point", -1 + i / 10)):
+                self.assertAlmostEqual(self.entities[f"hvac_{room}_{key}"].native_value, expected)
+        self.assertEqual(average.native_value, 50.5)
+        target = self.entities["hvac_diag_1094"]
+        self.assertIs(target.extra_state_attributes["mirror_matches"], True)
+        self.co.last_update_success = False
+        self.assertFalse(average.available)
+        self.assertIsNone(target.extra_state_attributes["mirror_matches"])
+        self.co.last_update_success = True
+        missing.add(1085)
+        self.co.data = await self.client.read_all_data()
+        self.assertFalse(target.available)
+        self.assertEqual(average.native_value, 50.5)
+        missing.clear()
+        missing.add(1152)
+        self.co.data = await self.client.read_all_data()
+        self.assertFalse(average.available)
+        self.assertTrue(target.available)
+        for raw, expected in ((0, 0), (1000, 100), (1001, None), (65535, None)):
+            self.co.data = self.client._parse_data({1152: raw})
+            self.assertEqual(average.native_value, expected)
+            self.assertEqual(average.available, expected is not None)
+        with self.assertLogs(modbus.__name__, "ERROR"):
+            for address in (1090, 1101, 1110, 1123, 1152):
+                self.assertEqual(registers.REGISTERS[address]["rw"], "RO")
+                self.assertFalse(await self.client.write_register(address, 44))
+        self.client._client.write_register.assert_not_called()
 
     async def test_controls(self):
         # Exercise every existing control with non-default presentation labels.
@@ -936,7 +1000,7 @@ class TemperatureGuardrailsTest(unittest.IsolatedAsyncioTestCase):
     def test_manifest_and_translations_v221(self):
         pkg_dir = Path(__file__).resolve().parents[1] / "custom_components" / "hvac_modbus"
         manifest = json.loads((pkg_dir / "manifest.json").read_text(encoding="utf-8"))
-        self.assertEqual(manifest["version"], "2.2.1")
+        self.assertEqual(manifest["version"], "2.3.0")
 
         strings = json.loads((pkg_dir / "strings.json").read_text(encoding="utf-8"))
         en = json.loads((pkg_dir / "translations" / "en.json").read_text(encoding="utf-8"))

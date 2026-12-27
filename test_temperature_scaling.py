@@ -5,7 +5,7 @@
 
 # 模拟寄存器定义
 REGISTERS = {
-    1090: {"name": "客厅设定温度", "unit": "°C", "rw": "RW", "scaling": 0.5, "desc": "客厅目标温度"},
+    1094: {"name": "客厅设定温度", "unit": "°C", "rw": "RW", "scaling": 0.5, "desc": "客厅目标温度"},
 }
 
 def unscale_value(value: float, address: int) -> int:
@@ -35,9 +35,9 @@ print("=" * 50)
 
 # 测试场景
 test_cases = [
-    ("设定20°C", 20.0, 1090),
-    ("设定22.5°C", 22.5, 1090),
-    ("设定25°C", 25.0, 1090),
+    ("设定20°C", 20.0, 1094),
+    ("设定22.5°C", 22.5, 1094),
+    ("设定25°C", 25.0, 1094),
 ]
 
 for name, temp, addr in test_cases:

@@ -46,7 +46,6 @@ REGISTERS = {
     1087: {"name": "客厅实际湿度", "unit": "%", "rw": "RO", "scaling": 0.1, "desc": "客厅当前湿度", "group": "living_room"},
     1088: {"name": "客厅露点温度", "unit": "°C", "signed": True, "rw": "RO", "scaling": 0.1, "desc": "客厅露点温度", "group": "living_room"},
     # 1089: {"name": "客厅辐射开关", "unit": "", "rw": "RW", "scaling": 1, "desc": "1:开 0:关", "group": "living_room"},
-    # 1090: {"name": "客厅设定温度", "unit": "°C", "signed": True, "rw": "RW", "scaling": 0.5, "desc": "客厅目标温度", "group": "living_room"},
     1093: {"name": "客厅辐射开关", "unit": "", "rw": "RW", "scaling": 1, "desc": "先于1089变化", "group": "living_room"},
     1094: {"name": "客厅温度设定", "unit": "°C", "signed": True, "rw": "RW", "scaling": 0.5, "desc": "先于1090变化", "group": "living_room"},
     
@@ -56,7 +55,6 @@ REGISTERS = {
     1097: {"name": "主卧实际湿度", "unit": "%", "rw": "RO", "scaling": 0.1, "desc": "主卧当前湿度", "group": "master_bedroom"},
     1098: {"name": "主卧露点温度", "unit": "°C", "signed": True, "rw": "RO", "scaling": 0.1, "desc": "主卧露点温度", "group": "master_bedroom"},
     # 1099: {"name": "主卧辐射开关", "unit": "", "rw": "RW", "scaling": 1, "desc": "1:开 0:关", "group": "master_bedroom"},
-    # 1101: {"name": "主卧设定温度", "unit": "°C", "signed": True, "rw": "RW", "scaling": 0.5, "desc": "主卧目标温度", "group": "master_bedroom"},
     1103: {"name": "主卧辐射开关", "unit": "", "rw": "RW", "scaling": 1, "desc": "面板辐射设置", "group": "master_bedroom"},
     1104: {"name": "主卧设定温度", "unit": "°C", "signed": True, "rw": "RW", "scaling": 0.5, "desc": "面板温度设置", "group": "master_bedroom"},
     
@@ -66,7 +64,6 @@ REGISTERS = {
     1107: {"name": "次卧实际湿度", "unit": "%", "rw": "RO", "scaling": 0.1, "desc": "次卧当前湿度", "group": "second_bedroom"},
     1108: {"name": "次卧露点温度", "unit": "°C", "signed": True, "rw": "RO", "scaling": 0.1, "desc": "次卧露点温度", "group": "second_bedroom"},
     # 1109: {"name": "次卧辐射开关", "unit": "", "rw": "RW", "scaling": 1, "desc": "1:开 0:关", "group": "second_bedroom"},
-    # 1110: {"name": "次卧设定温度", "unit": "°C", "signed": True, "rw": "RW", "scaling": 0.5, "desc": "次卧目标温度", "group": "second_bedroom"},
     1113: {"name": "次卧温度设定", "unit": "°C", "signed": True, "rw": "RW", "scaling": 0.5, "desc": "面板温度设置", "group": "second_bedroom"},
     1114: {"name": "次卧辐射开关", "unit": "", "rw": "RW", "scaling": 1, "desc": "面板辐射设置", "group": "second_bedroom"},
     
@@ -78,7 +75,6 @@ REGISTERS = {
     1119: {"name": "书房实际湿度", "unit": "%", "rw": "RO", "scaling": 0.1, "desc": "书房当前湿度", "group": "study_room"},
     1120: {"name": "书房露点温度", "unit": "°C", "signed": True, "rw": "RO", "scaling": 0.1, "desc": "书房露点温度", "group": "study_room"},
     # 1121: {"name": "书房辐射开关", "unit": "", "rw": "RW", "scaling": 1, "desc": "1:开 0:关", "group": "study_room"},
-    # 1123: {"name": "书房设定温度", "unit": "°C", "signed": True, "rw": "RW", "scaling": 0.5, "desc": "书房目标温度", "group": "study_room"},
     
     # ========== 厨卫与功能区 ==========
     1133: {"name": "厨卫辐射开关", "unit": "", "rw": "RW", "scaling": 1, "desc": "厨房卫生间辐射控制", "group": "kitchen"},
@@ -95,7 +91,13 @@ def _diagnostic(name, desc, unit="", scaling=1):
     }
 
 
+SETPOINT_MIRRORS = {1094: 1090, 1104: 1101, 1113: 1110, 1115: 1123}
+# Parsed with the room block, exposed only as attributes of the target.
+for target, mirror in SETPOINT_MIRRORS.items():
+    REGISTERS[mirror] = _diagnostic("目标温度镜像", f"仅与 {target} 对照，不确认写入", "°C", 0.5)
+
 DIAGNOSTICS = {
+    1152: _diagnostic("四区平均相对湿度", "设备读数，与四区相对湿度算术平均值相符，非本地计算", "%", 0.1),
     1029: _diagnostic("处理侧空气温度", "测点位置待核实", "°C", 0.1),
     1030: _diagnostic("处理侧空气相对湿度", "测点位置待核实", "%", 0.1),
     1031: _diagnostic("状态原码", "不推断运行模式"),
@@ -121,9 +123,8 @@ CANDIDATES = {
     **{addr: _diagnostic("慢变温度候选", "低置信，测点与用途未确认", "°C", 0.1)
        for addr in (1057, 1060, 1166)},
     1061: _diagnostic("环温候选", "低置信，位置未确认", "°C", 0.1),
-    1069: _diagnostic("设定镜像候选", "低置信，来源未确认，不用于反馈", "°C", 0.1),
+    1069: _diagnostic("设定镜像候选", "来源未确认，不能视为 1062 的镜像或反馈", "°C", 0.1),
     1143: _diagnostic("联动候选原字", "低置信，关联与方向未确认"),
-    1152: _diagnostic("平均湿度候选", "低置信，范围和算法未确认", "%", 0.1),
     **{addr: _diagnostic("通道原字", "低置信，通道用途和对应区域未确认")
        for addr in range(1134, 1141)},
 }

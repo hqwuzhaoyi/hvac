@@ -10,9 +10,9 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
-from .const import DOMAIN, ROOM_IDS
+from .const import DOMAIN, HARD_ROOM_MAX_TEMP, HARD_ROOM_MIN_TEMP, ROOM_IDS
 from .coordinator import HVACDataCoordinator
-from .registers import DIAGNOSTICS, REGISTERS, ROOMS, VERIFIED, display_name
+from .registers import DIAGNOSTICS, REGISTERS, ROOMS, SETPOINT_MIRRORS, VERIFIED, display_name
 
 try:
     from homeassistant.const import UnitOfDensity, UnitOfRatio
@@ -262,9 +262,18 @@ class HVACDiagnosticSensor(SensorEntity):
         )
 
     @property
+    def suggested_object_id(self) -> str | None:
+        """Keep the AFDD object ID on new installations as well as upgrades."""
+        if self._address == 1152:
+            return "ping_jun_shi_du_hou_xuan_1152"
+        return super().suggested_object_id
+
+    @property
     def native_value(self) -> float | str | None:
         register = self.coordinator.get_register_data(self._address)
         if register is None:
+            return None
+        if self._address == 1152 and not 0 <= register["raw"] <= 1000:
             return None
         if self._address == 1049:
             return f"0x{register['raw']:04X}"
@@ -280,6 +289,15 @@ class HVACDiagnosticSensor(SensorEntity):
             "verification": DIAGNOSTICS[self._address]["desc"]
             if self._address in DIAGNOSTICS else "按地址组显示，房间名称需现场核对",
         }
+        if self._address in SETPOINT_MIRRORS:
+            address = SETPOINT_MIRRORS[self._address]
+            mirror = self.coordinator.get_register_data(address)
+            attrs.update(mirror_address=address, mirror_temperature_c=None, mirror_matches=None)
+            # Limit comparisons only. Preserve the original target even outside write limits.
+            if (self.available and mirror is not None
+                    and HARD_ROOM_MIN_TEMP <= register["value"] <= HARD_ROOM_MAX_TEMP
+                    and HARD_ROOM_MIN_TEMP <= mirror["value"] <= HARD_ROOM_MAX_TEMP):
+                attrs.update(mirror_temperature_c=mirror["value"], mirror_matches=raw == mirror["raw"])
         if raw is not None and self._address == 1049:
             attrs["bits"] = {f"bit_{i}": (raw >> i) & 1 for i in range(16)}
             attrs["decimal"] = raw

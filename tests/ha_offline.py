@@ -33,7 +33,7 @@ class FakeClient:
         self.connected = False
 
     async def read_holding_registers(self, address, count, device_id):
-        values = {1033: 1, 1034: 1, 1041: 2, 1047: 50, 1062: 350, 1094: 44}
+        values = {1033: 1, 1034: 1, 1041: 2, 1047: 50, 1062: 350, 1094: 44, 1090: 44, 1152: 532}
         return SimpleNamespace(
             isError=lambda: False,
             registers=[values.get(i, 210) for i in range(address, address + count)],
@@ -66,6 +66,10 @@ async def run(path):
     before = snapshot()
     assert len(before) == 92, len(before)
     assert sum(not item.disabled for item in before.values()) == 67
+    average = before["hvac_diag_1152"]
+    assert average.disabled_by == er.RegistryEntryDisabler.INTEGRATION
+    assert average.entity_id == "sensor.ping_jun_shi_du_hou_xuan_1152"
+    assert average.original_name == "四区平均相对湿度 (1152)"
     registry.async_update_entity(before["hvac_living_room_temp"].entity_id, name="保留")
     # Simulate old integration defaults, explicit user opt-out and opt-in.
     for address, reason in ((1029, er.RegistryEntryDisabler.INTEGRATION),
@@ -73,10 +77,14 @@ async def run(path):
         registry.async_update_entity(before[f"hvac_diag_{address}"].entity_id, disabled_by=reason)
     # Mix verified registers with optional raw words, including both legacy IDs.
     selected = ["hvac_register_1048", "hvac_fresh_air_status_code1"] + [
-        f"hvac_diag_{a}" for a in (1045, 1046, 1162, 1163, 1164, 1165, 1161, 1050, 1051, 1052)
+        f"hvac_diag_{a}" for a in (1045, 1046, 1162, 1163, 1164, 1165, 1161, 1050, 1051, 1052, 1152)
     ]
     for key in selected:
         registry.async_update_entity(before[key].entity_id, disabled_by=None)
+    # Simulate the old 1152 registry name with a user override before reload.
+    registry.async_update_entity(
+        average.entity_id, original_name="平均湿度候选 (1152)", name="区域湿度"
+    )
     flow = hass.config_entries.options
     form = await flow.async_init(entry.entry_id)
     values = form["data_schema"]({})
@@ -97,6 +105,11 @@ async def run(path):
     assert not after["hvac_diag_1029"].disabled
     assert after["hvac_diag_1030"].disabled_by == er.RegistryEntryDisabler.USER
     assert all(not after[key].disabled for key in selected)
+    assert after["hvac_diag_1152"].original_name == "四区平均相对湿度 (1152)"
+    assert after["hvac_diag_1152"].name == "区域湿度"
+    assert float(hass.states.get(average.entity_id).state) == 53.2
+    attrs = hass.states.get(after["hvac_diag_1094"].entity_id).attributes
+    assert attrs["mirror_temperature_c"] == 22 and attrs["mirror_matches"] is True
     assert "东区" in after["hvac_diag_1091"].original_name
     assert "东区" in after["hvac_diag_1094"].original_name
     assert "东区" in after["hvac_observation_delta_1085"].original_name
